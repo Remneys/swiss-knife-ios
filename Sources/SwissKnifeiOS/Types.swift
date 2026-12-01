@@ -434,10 +434,11 @@ public struct Offering: Sendable, Equatable {
 
     public let identifier: String
     public let serverDescription: String
-    /// Free-form metadata supplied by the backend — we type as
-    /// `[String: String]` rather than `[String: Any]` to keep the value
-    /// `Sendable` / `Equatable`. Backends should JSON-encode richer values
-    /// into the string fields if needed.
+    /// Free-form metadata supplied by the backend, typed `[String: String]`
+    /// rather than `[String: Any]` to keep the value `Sendable` /
+    /// `Equatable`. A string value is kept as is; any other JSON value (an
+    /// array, an object, a number, a boolean, null) is stored as its JSON
+    /// text, so `decodeMetadata(_:forKey:)` can read it back.
     public let metadata: [String: String]
     public let availablePackages: [Package]
 
@@ -451,6 +452,30 @@ public struct Offering: Sendable, Equatable {
         self.serverDescription = serverDescription
         self.metadata = metadata
         self.availablePackages = availablePackages
+    }
+
+    /// Decode the metadata value at `key` as `T`, or nil when the key is
+    /// missing or the value does not decode as `T`.
+    ///
+    /// ```swift
+    /// struct Feature: Decodable { let title: String; let pro: Bool }
+    /// let features = offering.decodeMetadata([Feature].self, forKey: "features")
+    /// let headline = offering.decodeMetadata(String.self, forKey: "headline")
+    /// ```
+    ///
+    /// A non-string value is decoded from its JSON text. A string value is
+    /// decoded as a JSON string, so `String` and string-backed types read it.
+    public func decodeMetadata<T: Decodable>(
+        _ type: T.Type,
+        forKey key: String,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> T? {
+        guard let raw = metadata[key] else { return nil }
+        if let value = try? decoder.decode(T.self, from: Data(raw.utf8)) {
+            return value
+        }
+        guard let quoted = try? JSONEncoder().encode(raw) else { return nil }
+        return try? decoder.decode(T.self, from: quoted)
     }
 
     // MARK: Convenience accessors (mirror RC's `Offering` shape)
@@ -500,6 +525,14 @@ public enum PurchasesError: Error, Equatable, Sendable {
     case backendRejected(statusCode: Int, message: String?)
     /// Backend returned 5xx or transport error — retriable.
     case backendUnavailable(statusCode: Int?, message: String?)
+    /// The backend could not use the app's App Store / Play credential: the
+    /// store refused it (503 `store_credentials_refused`) or none is
+    /// configured (400 `store_credentials_missing`). Nothing was recorded and
+    /// nothing is wrong with the purchase; the transaction stays unfinished
+    /// for a later post. `retryAfter` is the server's interval (seconds) before
+    /// asking again: a person has to fix the key, which can take hours.
+    /// RevenueCat's `INVALID_CREDENTIALS_ERROR` in React Native.
+    case invalidStoreCredentials(statusCode: Int, retryAfter: TimeInterval?)
     /// Caller invoked an API before `SwissKnife.configure(...)`.
     case notConfigured
     /// Catch-all — keep a stable case so callers can still pattern-match
@@ -519,6 +552,9 @@ public enum PurchasesError: Error, Equatable, Sendable {
         case .backendUnavailable(let code, let msg):
             let codeStr = code.map { "HTTP \($0)" } ?? "transport error"
             return "Backend unavailable (\(codeStr))" + (msg.map { ": \($0)" } ?? "")
+        case .invalidStoreCredentials(let code, let retryAfter):
+            return "The store credentials of this app could not be used (HTTP \(code)); the purchase is kept"
+                + (retryAfter.map { " and can be validated again in \(Int($0)) s" } ?? "")
         case .notConfigured: return "SwissKnife.configure(...) must be called before this API."
         case .unknown(let m): return "Unknown error: \(m)"
         }

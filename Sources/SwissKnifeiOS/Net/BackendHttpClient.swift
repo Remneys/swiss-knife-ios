@@ -30,6 +30,11 @@
 //     goes through `performWithDeadline`.
 //   - Decoding is done by the caller via generics so each feature owns its
 //     own response shape — no monolithic response wrapper.
+//   - Every attempt asks the host's `SwissKnife.NetworkAccess` gate first
+//     and is reported to its observer (`performObserved`). A blocked attempt
+//     throws `PurchasesError.networkError` at once: no transport call, no
+//     retry, no backoff window. See `NetworkAccess.swift` for what each kind
+//     of request does while the gate is closed.
 
 import Foundation
 
@@ -92,30 +97,60 @@ internal final class URLSessionBackendTransport: BackendTransport, @unchecked Se
     /// be handling it.
     static let resourceTimeout: TimeInterval = 60
 
-    private let session: URLSession
+    /// Inactivity ceiling for a write the backend may take long to apply
+    /// (`BackendHttpClient.CallBudget.idempotentWrite`, the validate POST).
+    /// The backend answers validate only after it has recorded the purchase,
+    /// which takes one or two App Store / Play reads plus the database; on
+    /// 2026-11-30 that took 20–25 s during a deploy while the 20 s timeout
+    /// above gave up on every attempt and the server recorded the purchase
+    /// anyway. 60 s is the same budget as the operation deadline of such a
+    /// write, so one stalled attempt may use all of it.
+    static let longRequestTimeout: TimeInterval = 60
 
-    /// `nil` builds the timeout-configured default session. Tests inject
+    /// Whole-transfer ceiling for the long session: above
+    /// `longRequestTimeout`, so the inactivity timer, not this one, ends a
+    /// stalled write.
+    static let longResourceTimeout: TimeInterval = 90
+
+    private let session: URLSession
+    private let longSession: URLSession
+
+    /// `nil` builds the timeout-configured default sessions. Tests inject
     /// their own; `URLSession.shared` is deliberately NOT the default any
     /// more, because its configuration is process-global and cannot carry
     /// SDK-specific timeouts without changing them for the host app too.
-    init(session: URLSession? = nil) {
-        self.session = session ?? Self.makeDefaultSession()
+    ///
+    /// Two sessions because a session's `timeoutIntervalForRequest` is the
+    /// timer that applies: a request whose `timeoutInterval` asks for more
+    /// than `requestTimeout` goes through `longSession` (an injected
+    /// `session` serves both unless a `longSession` is injected too).
+    init(session: URLSession? = nil, longSession: URLSession? = nil) {
+        self.session = session ?? Self.makeSession(request: Self.requestTimeout, resource: Self.resourceTimeout)
+        self.longSession = longSession ?? session
+            ?? Self.makeSession(request: Self.longRequestTimeout, resource: Self.longResourceTimeout)
     }
 
     /// Read access to the configured session — tests assert the timeouts
     /// are actually applied rather than silently inherited from
     /// `URLSession.shared`.
     internal var sessionForTesting: URLSession { session }
+    internal var longSessionForTesting: URLSession { longSession }
 
-    private static func makeDefaultSession() -> URLSession {
+    private static func makeSession(request: TimeInterval, resource: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = requestTimeout
-        configuration.timeoutIntervalForResource = resourceTimeout
+        configuration.timeoutIntervalForRequest = request
+        configuration.timeoutIntervalForResource = resource
         return URLSession(configuration: configuration)
     }
 
+    /// The session whose timers fit `request`: `BackendHttpClient` stamps
+    /// every request's `timeoutInterval` with the budget of its call.
+    internal func session(for request: URLRequest) -> URLSession {
+        request.timeoutInterval > Self.requestTimeout ? longSession : session
+    }
+
     func perform(request: URLRequest) async throws -> BackendHttpResponse {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session(for: request).data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw PurchasesError.networkError(underlying: "Non-HTTP response")
         }
@@ -186,15 +221,46 @@ internal final class BackendHttpClient: @unchecked Sendable {
     ///     seconds of execution the OS grants after
     ///     `didEnterBackground`, where a flush is one of the callers.
     ///
-    /// One value for every call site, because there is no legitimately
-    /// long one to protect. Every route this client speaks —
-    /// `/offerings`, `/entitlements/list`, `/subscriptions/validate`,
+    /// Every route this client speaks — `/offerings`, `/entitlements/list`,
     /// `/users/identify`, `/users/attributes`, `/attribution/install`,
-    /// `/ingest` — is a small JSON request with a small JSON response,
-    /// and the ingest envelope is capped at 100 items. Nothing here
-    /// long-polls, streams, or uploads a file. Should one ever appear,
-    /// give it its own deadline rather than raising this one.
+    /// `/ingest` — is a small JSON request with a small JSON response, and
+    /// the ingest envelope is capped at 100 items. Nothing here long-polls,
+    /// streams, or uploads a file.
+    ///
+    /// The one exception is `/subscriptions/validate`: see
+    /// `defaultWriteDeadline` and `CallBudget.idempotentWrite`, which give it
+    /// its own deadline rather than raising this one.
     static let defaultOperationDeadline: TimeInterval = 30
+
+    /// Wall-clock ceiling for one `CallBudget.idempotentWrite` operation: the
+    /// validate POST.
+    ///
+    /// The backend answers validate only after it has read the purchase from
+    /// the store and recorded it, so it is the one call whose answer can take
+    /// long while the server is working, not stuck. 30 s with 20 s attempts
+    /// failed on the device while the server went on to record the purchase
+    /// (2026-11-30: answers took 20–25 s during a deploy), and the app showed
+    /// a failed purchase for a purchase the backend held. One stalled attempt
+    /// may now take all 60 s (`URLSessionBackendTransport.longRequestTimeout`);
+    /// an answer that comes back fast and transient (a 5xx, a refused
+    /// connection while a deploy swaps containers) is retried inside the same
+    /// 60 s, which re-posting a validate allows: the backend keys what it
+    /// records on the store's transaction (the subscription row under an
+    /// advisory lock on its original transaction id, the consumable ledger on
+    /// a unique transaction id), so the same purchase posted twice leaves one
+    /// record.
+    static let defaultWriteDeadline: TimeInterval = 60
+
+    /// What one call may take.
+    enum CallBudget: Sendable {
+        /// `URLSessionBackendTransport.requestTimeout` per attempt inside
+        /// `operationDeadline` — every read, identify, attributes, ingest.
+        case standard
+        /// `URLSessionBackendTransport.longRequestTimeout` per attempt inside
+        /// `writeDeadline`: a write the backend may take long to apply and
+        /// that is safe to post again (`/subscriptions/validate`).
+        case idempotentWrite
+    }
 
     private let transport: BackendTransport
     private let backoff: ExponentialBackoff
@@ -202,6 +268,7 @@ internal final class BackendHttpClient: @unchecked Sendable {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let operationDeadline: TimeInterval
+    private let writeDeadline: TimeInterval
 
     /// Client-wide "do not send before T" window this client REPORTS into.
     /// It never reads it: the gate holds back background telemetry only,
@@ -222,6 +289,9 @@ internal final class BackendHttpClient: @unchecked Sendable {
         // instead of half a minute. `<= 0` disables the deadline
         // entirely — only for tests that need the raw retry loop.
         operationDeadline: TimeInterval = BackendHttpClient.defaultOperationDeadline,
+        // The `.idempotentWrite` deadline; tests shorten it like the one
+        // above. `<= 0` disables it.
+        writeDeadline: TimeInterval = BackendHttpClient.defaultWriteDeadline,
         // Defaults to nil — no gate — so only `.shared` feeds the shared
         // window. Tests that exercise the gate pass their own instance.
         backoffGate: BackendBackoffGate? = nil
@@ -232,6 +302,7 @@ internal final class BackendHttpClient: @unchecked Sendable {
         self.encoder = encoder
         self.decoder = decoder
         self.operationDeadline = operationDeadline
+        self.writeDeadline = writeDeadline
         self.backoffGate = backoffGate
     }
 
@@ -287,33 +358,44 @@ internal final class BackendHttpClient: @unchecked Sendable {
     }
 
     /// POST raw `Data` (already serialized) and return raw response body.
-    /// Used by `IngestClient` which builds the envelope itself.
+    /// Used by `IngestClient` which builds the envelope itself, and by the
+    /// validate POST with `budget: .idempotentWrite`.
     func postRaw(
         path: String,
         body: Data,
-        maxRetries: Int = 3
+        maxRetries: Int = 3,
+        budget: CallBudget = .standard
     ) async throws -> Data {
-        let request = try makeRequest(method: "POST", path: path, query: [], body: body)
-        let response = try await performWithDeadline(request: request, maxRetries: maxRetries)
+        let request = try makeRequest(method: "POST", path: path, query: [], body: body, budget: budget)
+        let response = try await performWithDeadline(
+            request: request,
+            maxRetries: maxRetries,
+            deadline: budget == .idempotentWrite ? writeDeadline : operationDeadline
+        )
         return response.body
     }
 
     // MARK: - Request construction
 
     /// Build a `URLRequest` against the configured base URL. Adds the
-    /// `X-API-Key` header. Throws `PurchasesError.notConfigured` if the
-    /// SDK hasn't been configured yet.
+    /// `X-API-Key` header and stamps the per-attempt timeout of `budget`
+    /// (which `URLSessionBackendTransport` picks its session by). Throws
+    /// `PurchasesError.notConfigured` if the SDK hasn't been configured yet.
     func makeRequest(
         method: String,
         path: String,
         query: [(String, String)],
-        body: Data?
+        body: Data?,
+        budget: CallBudget = .standard
     ) throws -> URLRequest {
         let config = configResolver()
         guard !config.apiKey.isEmpty else { throw PurchasesError.notConfigured }
 
         let url = try Self.buildURL(baseURL: config.baseURL, path: path, query: query)
         var request = URLRequest(url: url)
+        request.timeoutInterval = budget == .idempotentWrite
+            ? URLSessionBackendTransport.longRequestTimeout
+            : URLSessionBackendTransport.requestTimeout
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -339,12 +421,13 @@ internal final class BackendHttpClient: @unchecked Sendable {
     /// left running detached.
     private func performWithDeadline(
         request: URLRequest,
-        maxRetries: Int
+        maxRetries: Int,
+        deadline: TimeInterval? = nil
     ) async throws -> BackendHttpResponse {
-        guard operationDeadline > 0 else {
+        let deadline = deadline ?? operationDeadline
+        guard deadline > 0 else {
             return try await performWithRetries(request: request, maxRetries: maxRetries)
         }
-        let deadline = operationDeadline
         return try await withThrowingTaskGroup(of: BackendHttpResponse.self) { group in
             group.addTask { [self] in
                 try await performWithRetries(request: request, maxRetries: maxRetries)
@@ -370,6 +453,7 @@ internal final class BackendHttpClient: @unchecked Sendable {
     /// on 4xx (no retries — 4xx is terminal), throws `backendUnavailable`
     /// after exhausting the retry budget for 5xx / network errors. 429 is
     /// retried up to `maxRetries` with respect for the `Retry-After` header.
+    /// A store credential answer (`invalidStoreCredentials`) is thrown at once.
     ///
     /// Bounded by attempts only — the wall-clock bound is
     /// `performWithDeadline`, which cancels this task when the budget runs
@@ -387,7 +471,7 @@ internal final class BackendHttpClient: @unchecked Sendable {
             // that would keep the doomed operation alive past its budget.
             try Task.checkCancellation()
             do {
-                let response = try await transport.perform(request: request)
+                let response = try await performObserved(request: request)
                 if (200...299).contains(response.statusCode) {
                     // Feed any observed server Date into Clock so subsequent
                     // `Clock.now()` calls converge on server wall-clock.
@@ -395,6 +479,16 @@ internal final class BackendHttpClient: @unchecked Sendable {
                         Clock.applyServerTime(serverDate, localObservedAt: Date())
                     }
                     return response
+                }
+                // The backend could not use the app's store credential
+                // (refused, 503; missing, 400). Not an overloaded backend:
+                // the gate stays as it is, and asking again before the
+                // server's Retry-After (an hour) gets the same answer.
+                if Self.storeCredentialCodes.contains(Self.extractErrorCode(from: response.body) ?? "") {
+                    throw PurchasesError.invalidStoreCredentials(
+                        statusCode: response.statusCode,
+                        retryAfter: response.retryAfterSeconds
+                    )
                 }
                 if response.statusCode == 429 || response.statusCode >= 500 {
                     // Client-wide, and BEFORE the retry decision: the
@@ -437,6 +531,64 @@ internal final class BackendHttpClient: @unchecked Sendable {
                 )
             }
         }
+    }
+
+    /// One attempt through the transport, behind the host's network gate and
+    /// reported to its observer (`SwissKnife.NetworkAccess`). A blocked
+    /// attempt throws `NetworkGate.blockedError` without touching the
+    /// transport: a `PurchasesError`, so the retry loop rethrows it at once
+    /// and never arms the backoff window for it.
+    private func performObserved(request: URLRequest) async throws -> BackendHttpResponse {
+        let described = NetworkGate.describe(request)
+        let requestBytes = request.httpBody?.count ?? 0
+        guard NetworkGate.allows(described) else {
+            NetworkGate.report(
+                described,
+                requestBytes: 0,
+                responseBytes: 0,
+                statusCode: nil,
+                startedAt: Date(),
+                outcome: .blocked
+            )
+            throw NetworkGate.blockedError
+        }
+        let startedAt = Date()
+        do {
+            let response = try await transport.perform(request: request)
+            NetworkGate.report(
+                described,
+                requestBytes: requestBytes,
+                responseBytes: response.body.count,
+                statusCode: response.statusCode,
+                startedAt: startedAt,
+                outcome: .completed
+            )
+            return response
+        } catch {
+            NetworkGate.report(
+                described,
+                requestBytes: requestBytes,
+                responseBytes: 0,
+                statusCode: nil,
+                startedAt: startedAt,
+                outcome: .failed
+            )
+            throw error
+        }
+    }
+
+    /// Seconds the client-wide backoff window (a 5xx / 429, with its
+    /// Retry-After) still holds; 0 when open or for a client without one.
+    var backoffRemaining: TimeInterval { backoffGate?.remaining ?? 0 }
+
+    /// The gate's view of a request this client would send to `path`, or
+    /// nil when the SDK is not configured (the send itself would throw
+    /// `.notConfigured`). Lets a queue skip a drain the gate would block.
+    func networkRequest(method: String, path: String) -> SwissKnife.NetworkAccess.Request? {
+        guard let request = try? makeRequest(method: method, path: path, query: [], body: nil) else {
+            return nil
+        }
+        return NetworkGate.describe(request)
     }
 
     private func sleep(forAttempt attempt: Int, honoring retryAfter: TimeInterval?) async throws {
@@ -513,4 +665,19 @@ internal final class BackendHttpClient: @unchecked Sendable {
         else { return nil }
         return json["error"] as? String
     }
+
+    /// The `error_code` of a JSON error body, if any.
+    private static func extractErrorCode(from body: Data) -> String? {
+        guard
+            let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return nil }
+        return json["error_code"] as? String
+    }
+
+    /// `/subscriptions/validate`'s answers about the app's store credential:
+    /// `PurchasesError.invalidStoreCredentials`.
+    private static let storeCredentialCodes: Set<String> = [
+        "store_credentials_refused",
+        "store_credentials_missing",
+    ]
 }

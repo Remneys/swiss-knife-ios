@@ -339,6 +339,12 @@ public final class SKPerformance {
 
     // MARK: - Send Transaction
 
+    /// The ingest queue, once every transaction already handed to
+    /// `sendTransaction` has reached it. For `SwissKnife.discardQueuedTelemetry`.
+    internal func settledIngest() -> IngestClient {
+        queue.sync { ingest }
+    }
+
     internal func sendTransaction(_ transaction: SKTransaction) {
         queue.async { [weak self] in
             self?.sendTransactionPayload(transaction)

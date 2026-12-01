@@ -64,6 +64,19 @@ public final class EntitlementsService {
     /// network call on the next `current()` request.
     public static let cacheTTL: TimeInterval = 24 * 60 * 60
 
+    /// When the app returns to the foreground, a cached `CustomerInfo` older
+    /// than this is re-read from the backend (`observeForeground()`), so a
+    /// purchase the backend recorded while the device thought it failed, a
+    /// grant made on the server, or a purchase from another device shows up
+    /// within one return to the app instead of at the end of `cacheTTL`.
+    ///
+    /// Five minutes is RevenueCat's foreground staleness for CustomerInfo, so
+    /// an app moving from it keeps the freshness it had, and it costs at most
+    /// one small `entitlements/list` read per five minutes of app switching.
+    /// Reads in between keep answering the cache (`getCustomerInfo()` still
+    /// re-reads by itself only past `cacheTTL`).
+    public static let foregroundRefreshAge: TimeInterval = 5 * 60
+
     /// RFC 3986 *unreserved* set. Anything outside it is percent-encoded
     /// before going into the `user_id` query value. Deliberately stricter
     /// than `.urlQueryAllowed`, which leaves `+`, `&` and `=` intact — the
@@ -95,6 +108,11 @@ public final class EntitlementsService {
     private var cacheLoaded = false
     private let cacheFileURL: URL
 
+    /// Set by `markStale()`, cleared by the next successful refresh. While
+    /// set, `current()` answers nil (so the caller refreshes) but the
+    /// snapshot is kept for `cachedWithinGrace()`. In memory only.
+    private var staleMarked = false
+
     // MARK: Network seam
 
     /// Dependency seam — production wires `BackendHttpClientEntitlementsTransport`;
@@ -105,11 +123,31 @@ public final class EntitlementsService {
     /// behavior without sleeping; production calls `Date()`.
     internal var now: () -> Date = { Date() }
 
-    // MARK: Refresh coalescing
+    /// `foregroundRefreshAge`; tests shorten it.
+    internal var foregroundRefreshAge: TimeInterval = EntitlementsService.foregroundRefreshAge
 
-    /// At most one in-flight refresh at a time. Concurrent callers await
-    /// the same task rather than racing the backend.
-    private var inflightRefresh: Task<CustomerInfo, Error>?
+    /// `observeForeground()` ran; its `AppLifecycle` subscription.
+    private var observingForeground = false
+    private var foregroundObserverToken: UUID?
+
+    // MARK: Refresh coalescing and ordering
+
+    /// The newest refresh started, numbered by `readsStarted`. Callers that
+    /// may share it await the same task rather than racing the backend.
+    private var inflightRefresh: (read: UInt64, task: Task<CustomerInfo, Error>)?
+
+    /// Every backend read gets the next number. A read numbered at or below
+    /// `readMark()` taken at some moment started before that moment.
+    private var readsStarted: UInt64 = 0
+
+    /// The read whose answer is the cache. An older read that answers later
+    /// is not cached over it.
+    private var readApplied: UInt64 = 0
+
+    /// Reads numbered at or below this started before the cache was marked
+    /// stale, invalidated, or re-keyed to another user: no caller joins them
+    /// any more and their answers are not cached.
+    private var readsSuperseded: UInt64 = 0
 
     /// AsyncStream continuations fed by every successful refresh (replaces
     /// RC's PurchasesDelegate→customerInfoStream path in commits 5/6).
@@ -165,6 +203,7 @@ public final class EntitlementsService {
                cached.customerInfo.originalAppUserId != configuredId {
                 clearDiskLocked()
                 cachedSnapshot = nil
+                readsSuperseded = readsStarted
             }
             self.currentUserId = userId
         }
@@ -172,13 +211,15 @@ public final class EntitlementsService {
 
     /// Update the user the cache should be keyed against (login / logout).
     /// Invalidates any cached state belonging to the previous identity so
-    /// userA's entitlements are never shown to userB.
+    /// userA's entitlements are never shown to userB, including the answer of
+    /// a read for userA still in flight.
     internal func setCurrentUser(_ userId: String?) {
         queue.sync {
             if currentUserId != userId {
                 clearDiskLocked()
                 cachedSnapshot = nil
                 currentUserId = userId
+                readsSuperseded = readsStarted
             }
         }
     }
@@ -191,14 +232,59 @@ public final class EntitlementsService {
     /// `SwissKnife.getCustomerInfo()` as the fast path.
     public func current() -> CustomerInfo? {
         queue.sync {
-            let snapshot = loadFromDiskIfNeededLocked()
-            guard let snapshot else { return nil }
-            let age = now().timeIntervalSince(snapshot.fetchedAt)
-            if age > Self.cacheTTL {
-                return nil
-            }
-            return snapshot.customerInfo
+            if staleMarked { return nil }
+            return withinGraceLocked()
         }
+    }
+
+    /// The cached `CustomerInfo` while it is inside the 24h grace window,
+    /// even after `markStale()`: what a read answers when the refresh
+    /// `markStale()` asked for fails.
+    internal func cachedWithinGrace() -> CustomerInfo? {
+        queue.sync { withinGraceLocked() }
+    }
+
+    private func withinGraceLocked() -> CustomerInfo? {
+        let snapshot = loadFromDiskIfNeededLocked()
+        guard let snapshot else { return nil }
+        let age = now().timeIntervalSince(snapshot.fetchedAt)
+        if age > Self.cacheTTL {
+            return nil
+        }
+        return snapshot.customerInfo
+    }
+
+    /// The cache is out of date (a grant made on the server, a promo code):
+    /// `current()` answers nil until the next successful `refresh()`, so the
+    /// next `SwissKnife.getCustomerInfo()` reads the backend. Unlike
+    /// `invalidate()` the snapshot is kept, so a read that fails can still
+    /// answer it inside the grace window.
+    public func markStale() {
+        queue.sync {
+            staleMarked = true
+            // A read already in flight may answer from before the change the
+            // caller knows of: the next refresh is a new read.
+            readsSuperseded = readsStarted
+        }
+    }
+
+    /// How old the cached `CustomerInfo` is (its last successful read), or
+    /// nil when there is none. Marked stale counts as no fresher than
+    /// `.infinity`, so a staleness check refreshes it.
+    internal func cacheAge() -> TimeInterval? {
+        queue.sync {
+            guard let snapshot = loadFromDiskIfNeededLocked() else { return nil }
+            if staleMarked { return .infinity }
+            return now().timeIntervalSince(snapshot.fetchedAt)
+        }
+    }
+
+    /// A point in the order of backend reads. A refresh asked for with
+    /// `refresh(startedAfter:)` this mark reads the backend after the moment
+    /// the mark was taken: take one when a write (a validate POST) has been
+    /// answered, or has failed in a way that may have reached the backend.
+    internal func readMark() -> UInt64 {
+        queue.sync { readsStarted }
     }
 
     /// Force a refresh from the backend. Coalesces concurrent callers onto
@@ -206,32 +292,103 @@ public final class EntitlementsService {
     /// kicks it off; subsequent callers await the same task. Throws on
     /// network/HTTP failure; the cache is left untouched on failure so the
     /// next `current()` can still serve a stale-but-valid response.
+    ///
+    /// After `markStale()`, `invalidate()` or a user switch it never joins a
+    /// read that started before them. Code that refreshes after its own write
+    /// uses `refresh(startedAfter:)`.
     @discardableResult
     public func refresh() async throws -> CustomerInfo {
+        try await refresh(startedAfter: 0)
+    }
+
+    /// `refresh()` that joins only a read which started after `mark`
+    /// (`readMark()`), else starts a new one.
+    ///
+    /// A refresh after a write must not join a read that began before the
+    /// write: that read can answer what the backend held before, and the
+    /// caller would hand a user who just paid their old, entitlement-less
+    /// `CustomerInfo` (and cache it until the next refresh). The new read
+    /// becomes the one later callers join; the older read still answers its
+    /// own callers, but is never cached over a newer one.
+    @discardableResult
+    internal func refresh(startedAfter mark: UInt64) async throws -> CustomerInfo {
         // Capture the in-flight task under the queue lock so we coalesce
         // racing callers without holding the lock across the network call.
-        // `Task` is a value type so we can't compare identity directly;
-        // instead the performRefresh closure clears `inflightRefresh` itself
-        // at the very end, before the awaiter returns.
         let task: Task<CustomerInfo, Error> = queue.sync {
-            if let existing = inflightRefresh {
-                return existing
+            if let existing = inflightRefresh, existing.read > max(mark, readsSuperseded) {
+                return existing.task
             }
+            readsStarted += 1
+            let read = readsStarted
             let newTask = Task { [weak self] () throws -> CustomerInfo in
                 guard let self else { throw PurchasesError.notConfigured }
-                do {
-                    let info = try await self.performRefresh()
-                    self.queue.async { self.inflightRefresh = nil }
-                    return info
-                } catch {
-                    self.queue.async { self.inflightRefresh = nil }
-                    throw error
+                // Only this read's own slot is cleared: a newer read may
+                // have taken it meanwhile.
+                defer {
+                    self.queue.async {
+                        if self.inflightRefresh?.read == read { self.inflightRefresh = nil }
+                    }
                 }
+                return try await self.performRefresh(read: read)
             }
-            inflightRefresh = newTask
+            inflightRefresh = (read, newTask)
             return newTask
         }
         return try await task.value
+    }
+
+    /// `refresh()`, answering the cache inside the grace window when the
+    /// backend cannot be read: after `markStale()` (and `current()` answering
+    /// nil) a paying user keeps access through a network error. Throws only
+    /// when there is no usable cache either.
+    internal func refreshOrCachedWithinGrace(startedAfter mark: UInt64 = 0) async throws -> CustomerInfo {
+        do {
+            return try await refresh(startedAfter: mark)
+        } catch {
+            if let cached = cachedWithinGrace() { return cached }
+            throw error
+        }
+    }
+
+    /// Re-read the backend when the cached `CustomerInfo` is older than
+    /// `maxAge` (or marked stale). No cache at all reads nothing: nobody has
+    /// asked for entitlements yet, and the first `getCustomerInfo()` will.
+    /// A failure keeps the cache. Returns whether it read the backend.
+    @discardableResult
+    internal func refreshIfOlderThan(_ maxAge: TimeInterval) async -> Bool {
+        guard let age = cacheAge(), age > maxAge else { return false }
+        do {
+            _ = try await refresh()
+        } catch {
+            os_log(
+                "EntitlementsService: revalidating a %{public}.0fs old cache failed: %{public}@",
+                log: log,
+                type: .info,
+                age.isFinite ? age : -1,
+                String(describing: error)
+            )
+        }
+        return true
+    }
+
+    /// Re-read a cache older than `foregroundRefreshAge` each time the app
+    /// returns to the foreground. Idempotent: one subscription per process,
+    /// made by `SwissKnife.configurePurchases(...)`. The answer reaches the
+    /// cache and every `customerInfoStream` subscriber.
+    internal func observeForeground() {
+        let first: Bool = queue.sync {
+            defer { observingForeground = true }
+            return !observingForeground
+        }
+        guard first else { return }
+        Task { @MainActor [weak self] in
+            let token = AppLifecycle.subscribe { event in
+                guard event == .willEnterForeground, let self else { return }
+                let maxAge = self.queue.sync { self.foregroundRefreshAge }
+                Task { await self.refreshIfOlderThan(maxAge) }
+            }
+            self?.queue.sync { self?.foregroundObserverToken = token }
+        }
     }
 
     /// Invalidate the cache: drop the in-memory snapshot AND remove the
@@ -241,6 +398,8 @@ public final class EntitlementsService {
         queue.sync {
             clearDiskLocked()
             cachedSnapshot = nil
+            staleMarked = false
+            readsSuperseded = readsStarted
         }
     }
 
@@ -301,13 +460,23 @@ public final class EntitlementsService {
             clearDiskLocked()
             cachedSnapshot = nil
             cacheLoaded = false
+            staleMarked = false
             inflightRefresh = nil
+            readsStarted = 0
+            readApplied = 0
+            readsSuperseded = 0
             streamContinuations.removeAll()
             serverURL = nil
             apiKey = nil
             currentUserId = nil
             transport = BackendHttpClientEntitlementsTransport()
             now = { Date() }
+            foregroundRefreshAge = Self.foregroundRefreshAge
+            observingForeground = false
+            if let token = foregroundObserverToken {
+                Task { @MainActor in AppLifecycle.unsubscribe(token) }
+            }
+            foregroundObserverToken = nil
         }
     }
 
@@ -316,6 +485,11 @@ public final class EntitlementsService {
     /// `entitlements/list` resolve the SAME subject in every configure shape.
     internal var _currentUserIdForTesting: String? {
         queue.sync { currentUserId }
+    }
+
+    /// Whether `observeForeground()`'s subscription is in place.
+    internal var _observesForegroundForTesting: Bool {
+        queue.sync { foregroundObserverToken != nil }
     }
 
     /// Test seam — write a known cache entry to disk so tests can exercise
@@ -331,7 +505,7 @@ public final class EntitlementsService {
 
     // MARK: Internals — refresh implementation
 
-    private func performRefresh() async throws -> CustomerInfo {
+    private func performRefresh(read: UInt64) async throws -> CustomerInfo {
         let (urlOpt, apiKey, userId) = queue.sync {
             (self.serverURL, self.apiKey, self.currentUserId)
         }
@@ -390,10 +564,21 @@ public final class EntitlementsService {
         }
 
         // Update cache atomically + fan out to subscribers.
-        queue.sync {
+        return queue.sync { () -> CustomerInfo in
+            // A newer read is already the cache: answer it, never older data.
+            if read <= readApplied, let newer = cachedSnapshot {
+                return newer.customerInfo
+            }
+            // Started before a stale mark, an invalidation or a user switch:
+            // its callers get what it read, the cache does not.
+            if read <= readsSuperseded || read <= readApplied {
+                return info
+            }
+            readApplied = read
             let cached = CachedCustomerInfo(customerInfo: info, fetchedAt: now())
             cachedSnapshot = cached
             cacheLoaded = true
+            staleMarked = false
             do { try writeToDiskLocked(cached) }
             catch {
                 os_log(
@@ -404,8 +589,8 @@ public final class EntitlementsService {
                 )
             }
             for c in streamContinuations.values { c.yield(info) }
+            return info
         }
-        return info
     }
 
     /// Parse the backend's `/api/sdk/entitlements/list` JSON response into

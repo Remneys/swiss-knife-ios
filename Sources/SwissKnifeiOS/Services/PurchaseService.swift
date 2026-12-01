@@ -49,6 +49,45 @@
 // `SwissKnife.addTransactionObserver` / `transactionEvents` once the backend
 // answered (see `TransactionEvents.swift`), after `finish()` and without
 // waiting for the observers.
+//
+// When the backend cannot record a purchase
+// -----------------------------------------
+// Apple has charged and StoreKit verified the transaction, so by default the
+// purchase does NOT fail: it returns the verified `StoreTransaction` with
+// `PurchaseResult.serverSyncPending == true` and the backend's error. The
+// transaction stays unfinished (StoreKit keeps it, so it is never lost) and
+// is posted again: on the timed retries below, when the app returns to the
+// foreground, when the network or the host's `NetworkAccess` gate comes back,
+// on `SwissKnife.retryPendingPurchaseSync()`, and at the next launch, when
+// StoreKit redelivers every unfinished transaction on `Transaction.updates`.
+// It is finished only once the backend recorded it. The backend is idempotent
+// on the transaction id, and the paths that post in the background skip a
+// transaction another one is posting (`inFlightTransactions`), so a retry
+// never counts a purchase twice.
+//
+// The automatic retries respect the backend's "not yet": after a store
+// credential refusal (`invalidStoreCredentials`, 503 with Retry-After: the
+// app's key needs a fix that can take hours to apply) none posts before the
+// server's interval, held between 1 minute and 6 hours (1 hour without one),
+// as on Android; after an overloaded backend (5xx / 429) none posts inside
+// the client's backoff window, which carries its Retry-After. A request the
+// host's gate blocked was never sent: no timer retries it, the gate's
+// reopening does. `retryPendingPurchaseSync()` is the host asking, and
+// always posts.
+//
+// A retry never moves a purchase to another account. It posts for the
+// subject the first post was for (the buyer), and only while that subject is
+// the one signed in: after a `logIn` / `logOut` to someone else the entry
+// waits (for the buyer to return, or for the next launch's redelivery) and
+// `hasPendingPurchaseSync` speaks for the signed-in subject only. An
+// unfinished transaction of an earlier run (buyer unknown, posted only by
+// `retryPendingPurchaseSync()`) goes through the silent sync's ownership
+// rule: one carrying another account's `appAccountToken` is left alone, and
+// the rest are posted as a silent sync, so the backend never moves one
+// another user holds.
+// `PurchasesConfiguration.failPurchaseWhenServerSyncFails` restores the old
+// contract (the purchase throws the backend's error); the React Native bridge
+// sets it, so RN apps see no change.
 
 import Foundation
 import StoreKit
@@ -79,6 +118,7 @@ public final class PurchaseService {
     /// `PurchaseValidationTransport` is gone; BackendHttpClient handles
     /// X-API-Key, retry, and Date-header Clock sync uniformly.
     internal var http: BackendHttpClient = BackendHttpClient.shared
+    private static let validatePath = "/api/sdk/subscriptions/validate"
 
     /// `AppStore.sync()` seam, called by the user-initiated `restorePurchases()`
     /// only. Production asks the App Store to sync this Apple ID's transactions
@@ -139,6 +179,66 @@ public final class PurchaseService {
     private var automaticSyncRuns = 0
     /// The sync in flight, so overlapping syncs run one after another.
     private var syncTail: Task<SyncOutcome, Never>?
+
+    // MARK: Pending server sync (guarded by `queue`)
+
+    /// A transaction Apple completed that the backend has not recorded yet:
+    /// whom it was posted for and how, so a retry posts it the same way.
+    internal struct PendingSync: Equatable, Sendable {
+        /// `SwissKnife.backendSubjectId()` of the first post: the buyer. A
+        /// retry posts for this subject, and only while it is signed in.
+        let subject: String
+        /// First posted as a silent sync (an earlier run's transaction of
+        /// unknown buyer), which the retries keep.
+        let silentSync: Bool
+    }
+
+    /// Transactions Apple completed that the backend has not recorded yet, as
+    /// this process saw them fail, by id. Each stays unfinished in StoreKit
+    /// until a retry records it.
+    private var pendingServerSync: [String: PendingSync] = [:]
+    /// Ids being posted right now, so the background paths (`Transaction.updates`,
+    /// the retries) never post the same transaction at once.
+    private var inFlightTransactions: Set<String> = []
+    /// The retry pass running now, if any (at most one).
+    private var retryTask: Task<Void, Never>?
+    /// The timed retry waiting to fire, if any.
+    private var timedRetryTask: Task<Void, Never>?
+    private var timedRetryAttempt = 0
+    /// No automatic retry before this (see the file header). Cleared by a
+    /// recorded post.
+    private var serverSyncNotBefore: Date?
+    private var retryTriggersInstalled = false
+    private var reachabilityToken: UUID?
+    /// Delays of the timed retries after a failure, in order; the foreground,
+    /// network and gate triggers keep working after they run out.
+    internal var serverSyncRetryDelays: [TimeInterval] = [15, 60, 300]
+    /// The wait after a store credential refusal: the server's Retry-After
+    /// held within these bounds, `credentialRetryDefault` without one
+    /// (Android's numbers).
+    internal var credentialRetryBounds = PurchaseService.defaultCredentialRetryBounds
+    private static let defaultCredentialRetryBounds: ClosedRange<TimeInterval> = 60...21_600
+    private static let credentialRetryDefault: TimeInterval = 3_600
+
+    /// StoreKit's unfinished transactions, verified, with a way to finish
+    /// each. Tests replace it (StoreKit transactions cannot be built outside
+    /// a StoreKit session).
+    internal var unfinishedTransactionsSource: () async -> [UnfinishedTransaction] =
+        PurchaseService.defaultUnfinishedTransactions
+
+    private static let defaultUnfinishedTransactions: () async -> [UnfinishedTransaction] = {
+        guard #available(iOS 15.0, macOS 12.0, *) else { return [] }
+        var unfinished: [UnfinishedTransaction] = []
+        for await result in StoreKit.Transaction.unfinished {
+            guard case .verified(let transaction) = result else { continue }
+            unfinished.append(UnfinishedTransaction(
+                facts: TransactionFacts(transaction),
+                jws: result.jwsRepresentation,
+                finish: { await transaction.finish() }
+            ))
+        }
+        return unfinished
+    }
 
     // MARK: Transaction.updates observer
 
@@ -232,7 +332,29 @@ public final class PurchaseService {
             automaticSyncDelay = 1.0
             automaticSyncMinimumInterval = 60
             syncTail = nil
+            pendingServerSync = [:]
+            inFlightTransactions = []
+            retryTask?.cancel()
+            retryTask = nil
+            timedRetryTask?.cancel()
+            timedRetryTask = nil
+            timedRetryAttempt = 0
+            serverSyncNotBefore = nil
+            serverSyncRetryDelays = [15, 60, 300]
+            credentialRetryBounds = PurchaseService.defaultCredentialRetryBounds
+            unfinishedTransactionsSource = PurchaseService.defaultUnfinishedTransactions
         }
+    }
+
+    /// Ids of transactions waiting for the backend (test introspection).
+    internal var pendingServerSyncForTesting: [String: PendingSync] {
+        queue.sync { pendingServerSync }
+    }
+
+    /// Wait for the retry pass running now, if any.
+    internal func _awaitRetryForTesting() async {
+        let task = queue.sync { retryTask }
+        await task?.value
     }
 
     // MARK: Public API — purchase
@@ -338,8 +460,11 @@ public final class PurchaseService {
         // success, so a restore on a bad connection keeps the entitlements
         // the user already had instead of wiping them. With nothing to
         // restore this matches RC's "restore returns CustomerInfo even when
-        // empty" shape, and a refresh error bubbles up.
-        return try await EntitlementsService.shared.refresh()
+        // empty" shape, and a refresh error bubbles up. A read that began
+        // before the posts above (an app's getCustomerInfo() in flight) may
+        // answer from before them, so this one starts after them.
+        let mark = EntitlementsService.shared.readMark()
+        return try await EntitlementsService.shared.refresh(startedAfter: mark)
     }
 
     // MARK: Public API — silent sync
@@ -350,24 +475,34 @@ public final class PurchaseService {
     /// Never calls `AppStore.sync()`, so it never shows the Apple ID sheet;
     /// keep `restorePurchases()` for a Restore button. With nothing new it
     /// sends no transaction and answers from the cache (refreshing only when
-    /// there is none). A transaction the backend could not accept is
+    /// there is none or it is marked stale; a refresh that fails answers the
+    /// cache inside its grace window). A transaction the backend could not accept is
     /// reported (`TransactionEvent.serverConfirmed == false`) and posted
     /// again by the next sync. A purchase the backend holds for another user
     /// stays with them (the sync never moves one) and is reported with
     /// `TransactionEvent.ownedByAnotherUser`.
+    ///
+    /// A post that failed with a timeout, a dropped connection or a 5xx may
+    /// still have been recorded (the backend answered after the device gave
+    /// up), so the sync then reads the backend anyway instead of answering
+    /// the cache.
     @available(iOS 15.0, macOS 12.0, *)
     public func syncCurrentEntitlements() async throws -> CustomerInfo {
         let outcome = await runSync(automatic: false)
-        if outcome.accepted == 0, let cached = EntitlementsService.shared.current() {
+        if !outcome.needsRefresh, let cached = EntitlementsService.shared.current() {
             return cached
         }
-        return try await EntitlementsService.shared.refresh()
+        // Answers the cache when the backend cannot be read (after
+        // `invalidateCustomerInfoCache()`, say), as Android's sync does.
+        return try await EntitlementsService.shared.refreshOrCachedWithinGrace(startedAfter: outcome.readMark)
     }
 
     /// Schedule the automatic sync (configure, logIn). A newer trigger
     /// replaces one still waiting out the debounce; a subject synced within
     /// `automaticSyncMinimumInterval` is skipped.
     internal func scheduleAutomaticSync(trigger: AutomaticSyncTrigger) {
+        // A logIn may bring back the buyer of a purchase still pending.
+        if trigger == .logIn { scheduleRetryOfPendingServerSync() }
         queue.sync {
             guard engineConfigured, settings.syncEntitlementsAutomatically else { return }
             pendingAutomaticSync?.cancel()
@@ -384,8 +519,8 @@ public final class PurchaseService {
                 guard self.claimAutomaticSync(subject: SwissKnife.backendSubjectId()) else { return }
                 if #available(iOS 15.0, macOS 12.0, *) {
                     let outcome = await self.runSync(automatic: true)
-                    if outcome.accepted > 0 {
-                        _ = try? await EntitlementsService.shared.refresh()
+                    if outcome.needsRefresh {
+                        _ = try? await EntitlementsService.shared.refresh(startedAfter: outcome.readMark)
                     }
                 }
             }
@@ -411,9 +546,18 @@ public final class PurchaseService {
     internal struct SyncOutcome: Sendable {
         var accepted = 0
         var failed = 0
+        /// Of `failed`: posts that may have reached the backend anyway (a
+        /// timeout, a dropped connection, a 5xx), so it may have recorded them.
+        var unconfirmed = 0
         var skipped = 0
         /// Transactions the backend holds for another user and left there.
         var ownedByOtherUsers: [String] = []
+        /// `EntitlementsService.readMark()` once every post had its answer: a
+        /// refresh for this sync starts after it.
+        var readMark: UInt64 = 0
+
+        /// The backend may now hold something the cache does not show.
+        var needsRefresh: Bool { accepted > 0 || unconfirmed > 0 }
     }
 
     /// One sync pass, after any pass already in flight (so two overlapping
@@ -464,6 +608,7 @@ public final class PurchaseService {
                 }
             } catch {
                 outcome.failed += 1
+                if error.mayHaveReachedBackend { outcome.unconfirmed += 1 }
                 os_log(
                     "PurchaseService: sync could not post productId=%{public}@: %{public}@",
                     log: log,
@@ -474,14 +619,14 @@ public final class PurchaseService {
                 emit(facts.event(kind: .sync, serverConfirmed: false))
             }
         }
+        outcome.readMark = EntitlementsService.shared.readMark()
         return outcome
     }
 
     // MARK: Internals
 
-    /// Final stage of a purchase: extract the verified transaction, POST
-    /// its JWS to the backend for validation, finish the transaction on
-    /// success, refresh the cache.
+    /// Final stage of a purchase: extract the verified transaction and settle
+    /// it with the backend (`settlePurchase`), which finishes it.
     @available(iOS 15.0, macOS 12.0, *)
     private func completePurchase(
         verification: VerificationResult2,
@@ -493,21 +638,6 @@ public final class PurchaseService {
         let jws = verification.jwsRepresentation
         switch verification {
         case .verified(let transaction):
-            let facts = TransactionFacts(transaction)
-            // Validate against backend first. If the backend rejects the
-            // receipt, we DO NOT finish the transaction — that gives Apple
-            // a chance to redeliver on the next launch, and the user a
-            // chance to retry. Only finish on validated success.
-            do {
-                try await post(facts, jws: jws)
-            } catch {
-                emit(facts.event(kind: .purchase, serverConfirmed: false))
-                throw error
-            }
-            await transaction.finish()
-            emit(facts.event(kind: .purchase, serverConfirmed: true))
-
-            let info = try await EntitlementsService.shared.refresh()
             let storeTx = StoreTransaction(
                 productIdentifier: transaction.productID,
                 transactionIdentifier: String(transaction.id),
@@ -515,10 +645,376 @@ public final class PurchaseService {
                 jwsRepresentation: jws,
                 quantity: transaction.purchasedQuantity
             )
-            return SwissKnife.PurchaseResult(transaction: storeTx, customerInfo: info)
+            return try await settlePurchase(
+                TransactionFacts(transaction),
+                jws: jws,
+                storeTransaction: storeTx
+            ) {
+                await transaction.finish()
+            }
 
         case .unverified(_, let error):
             throw PurchasesError.verificationFailed(reason: String(describing: error))
+        }
+    }
+
+    /// A purchase's verified transaction with the backend: POST its JWS,
+    /// then `finish` it (the transaction's `finish()`), report one purchase
+    /// event, and answer the entitlements read after the POST. Without
+    /// StoreKit, so tests drive it with a fake `finish`.
+    ///
+    /// The transaction is finished only once the backend recorded it (or
+    /// shows it granted, below). If the backend rejects the receipt or cannot
+    /// be reached, it stays unfinished: the retries post it again (see "When
+    /// the backend cannot record a purchase" at the top of this file),
+    /// StoreKit redelivers it on the next launch, and the silent sync posts
+    /// it again. Apple has charged, so the purchase then returns with
+    /// `serverSyncPending`; with `failPurchaseWhenServerSyncFails` (or
+    /// `strict: true`) it throws the error instead, as it always did.
+    ///
+    /// When the POST fails in a way that may still have reached the backend
+    /// (a timeout, a dropped connection, a 5xx), the backend may have recorded
+    /// the purchase and only its answer was lost: on 2026-11-30 the server
+    /// answered validate after the SDK had given up, and the app reported a
+    /// failed purchase while the server granted it. So the entitlements are
+    /// read anyway (`backendGrant`), and when that read shows the purchased
+    /// product active, the transaction is finished and the purchase succeeds
+    /// with that read.
+    internal func settlePurchase(
+        _ facts: TransactionFacts,
+        jws: String,
+        storeTransaction: StoreTransaction? = nil,
+        strict strictOverride: Bool? = nil,
+        finish: () async -> Void
+    ) async throws -> SwissKnife.PurchaseResult {
+        let strict = strictOverride ?? queue.sync { settings.failPurchaseWhenServerSyncFails }
+        let outcome = await settle(
+            facts,
+            jws: jws,
+            kind: .purchase,
+            skipIfInFlight: false,
+            recoverGrantedPurchase: true,
+            finish: finish
+        )
+        switch outcome {
+        case .recorded(let mark):
+            do {
+                let info = try await EntitlementsService.shared.refresh(startedAfter: mark)
+                return SwissKnife.PurchaseResult(transaction: storeTransaction, customerInfo: info)
+            } catch {
+                if strict { throw error }
+                // Recorded and finished; only the read-back failed. The next
+                // `getCustomerInfo()` reads the backend again.
+                EntitlementsService.shared.markStale()
+                return SwissKnife.PurchaseResult(
+                    transaction: storeTransaction,
+                    customerInfo: lastKnownCustomerInfo()
+                )
+            }
+        case .granted(let info):
+            return SwissKnife.PurchaseResult(transaction: storeTransaction, customerInfo: info)
+        case .failed(let error):
+            if strict { throw error }
+            return SwissKnife.PurchaseResult(
+                transaction: storeTransaction,
+                customerInfo: lastKnownCustomerInfo(),
+                serverSyncPending: true,
+                serverSyncError: (error as? PurchasesError)
+                    ?? .unknown(message: String(describing: error))
+            )
+        case .alreadyInFlight, .ownedByAnotherUser:
+            // Not reachable from a purchase (it never skips and is never a
+            // silent sync), kept total.
+            return SwissKnife.PurchaseResult(
+                transaction: storeTransaction,
+                customerInfo: lastKnownCustomerInfo(),
+                serverSyncPending: true,
+                serverSyncError: nil
+            )
+        }
+    }
+
+    /// The entitlements the SDK last read from the backend, or none.
+    private func lastKnownCustomerInfo() -> CustomerInfo {
+        EntitlementsService.shared.cachedWithinGrace()
+            ?? .empty(originalAppUserId: SwissKnife.backendSubjectId())
+    }
+
+    /// After a validate POST that failed with `error`: when it may have
+    /// reached the backend anyway (`mayHaveReachedBackend`), read the
+    /// entitlements (a new read, never one that began before the POST) and
+    /// answer them when they show `productId` active (an active entitlement
+    /// it grants, or an active subscription of it), else nil. The read
+    /// updates the cache and the `customerInfoStream` either way; a 4xx, an
+    /// error before sending and a failed read answer nil.
+    internal func backendGrant(afterFailedPost error: Error, productId: String) async -> CustomerInfo? {
+        guard error.mayHaveReachedBackend else { return nil }
+        let mark = EntitlementsService.shared.readMark()
+        guard let info = try? await EntitlementsService.shared.refresh(startedAfter: mark) else {
+            return nil
+        }
+        return info.grantsActiveAccess(from: productId) ? info : nil
+    }
+
+    // MARK: Settling one transaction
+
+    internal enum SettleOutcome {
+        /// The backend recorded it; it is finished. A read of what it now
+        /// holds starts after `mark`.
+        case recorded(mark: UInt64)
+        /// The POST failed, but a fresh read shows the purchase granted (the
+        /// backend recorded it and its answer was lost); it is finished.
+        case granted(CustomerInfo)
+        /// The backend could not record it; it stays unfinished and pending.
+        case failed(Error)
+        /// Another path is posting it now; nothing was done.
+        case alreadyInFlight
+        /// Posted as a silent sync, and the backend holds it for another user:
+        /// left unfinished, and not pending for this subject.
+        case ownedByAnotherUser
+    }
+
+    /// Post one verified transaction and finish it once the backend recorded
+    /// it, reporting the event. On failure it stays unfinished, is marked
+    /// pending, and the retries are armed. `skipIfInFlight` is for the
+    /// background paths: a transaction another path is posting is left to it.
+    /// `reportFailure` false keeps a background retry that failed again from
+    /// repeating the unconfirmed event the first failure already sent.
+    /// `recoverGrantedPurchase` (a purchase) reads the entitlements after a
+    /// POST that may have reached the backend (`backendGrant`). `subject`
+    /// (default: the signed-in one) is whom it is posted for, and what a
+    /// pending entry remembers; `silentSync` posts it as the sync does.
+    internal func settle(
+        _ facts: TransactionFacts,
+        jws: String,
+        kind: SwissKnife.TransactionEvent.Kind,
+        skipIfInFlight: Bool,
+        reportFailure: Bool = true,
+        recoverGrantedPurchase: Bool = false,
+        subject explicitSubject: String? = nil,
+        silentSync: Bool = false,
+        finish: () async -> Void
+    ) async -> SettleOutcome {
+        let id = facts.transactionId
+        let subject = explicitSubject ?? SwissKnife.backendSubjectId()
+        let claimed: Bool = queue.sync {
+            if skipIfInFlight && inFlightTransactions.contains(id) { return false }
+            inFlightTransactions.insert(id)
+            return true
+        }
+        guard claimed else { return .alreadyInFlight }
+        defer { _ = queue.sync { inFlightTransactions.remove(id) } }
+        let posted: PostOutcome
+        do {
+            posted = try await post(facts, jws: jws, subject: subject, silentSync: silentSync)
+        } catch {
+            if recoverGrantedPurchase,
+               let info = await backendGrant(afterFailedPost: error, productId: facts.productId) {
+                os_log(
+                    "PurchaseService: validate failed (%{public}@) but the backend grants productId=%{public}@; finishing the purchase",
+                    log: log,
+                    type: .info,
+                    String(describing: error),
+                    facts.productId
+                )
+                // Not remembered as synced: the next silent sync posts it
+                // again and records the backend's own answer.
+                await finish()
+                queue.sync { _ = pendingServerSync.removeValue(forKey: id) }
+                emit(facts.event(kind: kind, serverConfirmed: true))
+                return .granted(info)
+            }
+            queue.sync {
+                pendingServerSync[id] = PendingSync(subject: subject, silentSync: silentSync)
+                let backOff = serverSyncBackOffLocked(after: error)
+                if backOff > 0 {
+                    let until = Date().addingTimeInterval(backOff)
+                    serverSyncNotBefore = max(serverSyncNotBefore ?? until, until)
+                }
+            }
+            if reportFailure { emit(facts.event(kind: kind, serverConfirmed: false)) }
+            // Blocked by the host's gate: never sent, and the gate's
+            // reopening posts it (`NetworkGate.resumeQueuedWork`).
+            if (error as? PurchasesError)?.isBlockedByHostNetworkAccess != true {
+                armServerSyncRetries()
+            }
+            return .failed(error)
+        }
+        if posted == .ownedByAnotherUser {
+            // A silent sync's answer: the backend holds it for another user
+            // and left it there. Not this subject's to record or finish.
+            queue.sync { _ = pendingServerSync.removeValue(forKey: id) }
+            emit(facts.event(kind: kind, serverConfirmed: false, ownedByAnotherUser: true))
+            return .ownedByAnotherUser
+        }
+        let mark = EntitlementsService.shared.readMark()
+        await finish()
+        queue.sync {
+            _ = pendingServerSync.removeValue(forKey: id)
+            serverSyncNotBefore = nil
+        }
+        emit(facts.event(kind: kind, serverConfirmed: true))
+        return .recorded(mark: mark)
+    }
+
+    /// How long the automatic retries wait after `error` (see the file
+    /// header). A network failure waits for nothing: the network's return is
+    /// one of the triggers. On `queue`.
+    private func serverSyncBackOffLocked(after error: Error) -> TimeInterval {
+        switch error as? PurchasesError {
+        case .invalidStoreCredentials(_, let retryAfter)?:
+            let bounds = credentialRetryBounds
+            return min(max(retryAfter ?? Self.credentialRetryDefault, bounds.lowerBound), bounds.upperBound)
+        case .backendUnavailable?:
+            return http.backoffRemaining
+        default:
+            return 0
+        }
+    }
+
+    /// Seconds left before an automatic retry may post, 0 when it may now.
+    private var serverSyncBackOffRemaining: TimeInterval {
+        queue.sync { serverSyncNotBefore.map { max(0, $0.timeIntervalSinceNow) } ?? 0 }
+    }
+
+    // MARK: Retrying what the backend has not recorded
+
+    /// Whether a transaction the signed-in subject bought is still waiting
+    /// for the backend.
+    internal var hasPendingServerSync: Bool {
+        let subject = SwissKnife.backendSubjectId()
+        return queue.sync { pendingServerSync.values.contains { $0.subject == subject } }
+    }
+
+    /// Post the unfinished transactions again and finish each the backend
+    /// records. `onlyPending` limits it to the ones this process saw fail
+    /// (the automatic triggers); otherwise every unfinished transaction is
+    /// posted (the public retry). Returns true when nothing the signed-in
+    /// subject bought is pending after.
+    ///
+    /// Never for another account (see the file header): a pending entry is
+    /// posted for its buyer and only while the buyer is signed in; an
+    /// unfinished transaction of unknown buyer is skipped when its
+    /// `appAccountToken` is not the signed-in user's, and otherwise posted
+    /// as a silent sync.
+    @discardableResult
+    internal func retryPendingServerSync(onlyPending: Bool) async -> Bool {
+        let subject = SwissKnife.backendSubjectId()
+        let (pending, automaticTokens) = queue.sync { (pendingServerSync, settings.automaticAppAccountToken) }
+        if onlyPending && !pending.values.contains(where: { $0.subject == subject }) { return true }
+        let ownToken = automaticTokens ? SwissKnife.defaultAppAccountToken() : nil
+        let unfinished = await unfinishedTransactionsSource()
+        var recordedAny = false
+        for candidate in unfinished {
+            let facts = candidate.facts
+            let entry = pending[facts.transactionId]
+            if let entry {
+                // Bought by another subject (a logIn / logOut since): it waits
+                // for its buyer, never posted for whoever is signed in now.
+                guard entry.subject == subject else { continue }
+            } else {
+                if onlyPending { continue }
+                // Bought with another account's token: the sync's rule.
+                if let token = facts.appAccountToken, token != ownToken { continue }
+            }
+            let outcome = await settle(
+                facts,
+                jws: candidate.jws,
+                kind: facts.updateKind,
+                skipIfInFlight: true,
+                reportFailure: entry == nil,
+                subject: entry?.subject ?? subject,
+                silentSync: entry?.silentSync ?? true,
+                finish: candidate.finish
+            )
+            if case .recorded = outcome { recordedAny = true }
+        }
+        let left: Bool = queue.sync {
+            // A pending one StoreKit no longer holds was finished elsewhere.
+            // Only the ones pending when this pass began are judged: one
+            // another path recorded since is missing from `unfinished`, read
+            // before it, and stays for the next pass.
+            let keep = Set(unfinished.map { $0.facts.transactionId }).union(inFlightTransactions)
+            pendingServerSync = pendingServerSync.filter { keep.contains($0.key) || pending[$0.key] == nil }
+            let mine = pendingServerSync.values.contains { $0.subject == subject }
+            if !mine { timedRetryAttempt = 0 }
+            return mine
+        }
+        if recordedAny {
+            await refreshEntitlementsAfterTransactionUpdate(
+                startedAfter: EntitlementsService.shared.readMark()
+            )
+        }
+        return !left
+    }
+
+    /// Start a retry pass of the pending transactions, unless one is running,
+    /// there is nothing pending, the backend said not yet
+    /// (`serverSyncNotBefore`; the timed retry waits for it) or the host's
+    /// gate would block the post (its reopening calls this again). The
+    /// automatic triggers call this, some on the main thread.
+    internal func scheduleRetryOfPendingServerSync() {
+        let subject = SwissKnife.backendSubjectId()
+        queue.sync {
+            guard engineConfigured,
+                  pendingServerSync.values.contains(where: { $0.subject == subject }),
+                  retryTask == nil,
+                  serverSyncNotBefore.map({ $0 <= Date() }) ?? true
+            else { return }
+            retryTask = Task { [weak self] in
+                guard let self else { return }
+                // In the task, not on the caller's thread: the host's
+                // `requestFilter` is promised a background thread.
+                let request = self.http.networkRequest(method: "POST", path: Self.validatePath)
+                if request.map(NetworkGate.allows) ?? true {
+                    await self.retryPendingServerSync(onlyPending: true)
+                }
+                self.queue.sync { self.retryTask = nil }
+            }
+        }
+    }
+
+    /// After a failure: book the next timed retry, no earlier than the
+    /// backend allows, and (once per process) retry on foreground and when
+    /// the network comes back.
+    private func armServerSyncRetries() {
+        installRetryTriggersIfNeeded()
+        queue.sync {
+            guard timedRetryTask == nil, timedRetryAttempt < serverSyncRetryDelays.count else { return }
+            let notBefore = serverSyncNotBefore.map { $0.timeIntervalSinceNow } ?? 0
+            let delay = max(serverSyncRetryDelays[timedRetryAttempt], notBefore)
+            timedRetryAttempt += 1
+            timedRetryTask = Task { [weak self] in
+                // Again while the backend's "not yet" lasts: a later failure
+                // may have moved it.
+                var wait = delay
+                while wait > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    wait = self?.serverSyncBackOffRemaining ?? 0
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.queue.sync { self.timedRetryTask = nil }
+                self.scheduleRetryOfPendingServerSync()
+            }
+        }
+    }
+
+    private func installRetryTriggersIfNeeded() {
+        let install: Bool = queue.sync {
+            if retryTriggersInstalled { return false }
+            retryTriggersInstalled = true
+            return true
+        }
+        guard install else { return }
+        let token = Reachability.shared.addObserver { [weak self] reachable in
+            if reachable { self?.scheduleRetryOfPendingServerSync() }
+        }
+        queue.sync { reachabilityToken = token }
+        Task { @MainActor [weak self] in
+            _ = AppLifecycle.subscribe { event in
+                if event == .willEnterForeground { self?.scheduleRetryOfPendingServerSync() }
+            }
         }
     }
 
@@ -533,12 +1029,21 @@ public final class PurchaseService {
         switch result {
         case .verified(let transaction):
             let facts = TransactionFacts(transaction)
-            do {
-                try await post(facts, jws: jws)
-                await transaction.finish()
-                emit(facts.event(kind: facts.updateKind, serverConfirmed: true))
-                await refreshEntitlementsAfterTransactionUpdate()
-            } catch {
+            let outcome = await settle(
+                facts,
+                jws: jws,
+                kind: facts.updateKind,
+                skipIfInFlight: true,
+                finish: { await transaction.finish() }
+            )
+            switch outcome {
+            case .recorded(let mark):
+                await refreshEntitlementsAfterTransactionUpdate(startedAfter: mark)
+            case .granted:
+                break // only a purchase asks for the grant read
+            case .failed(let error):
+                // Left unfinished, as before: StoreKit redelivers it, and the
+                // retries post it again in this process.
                 os_log(
                     "PurchaseService: backend validation failed for incoming transaction productId=%{public}@: %{public}@",
                     log: log,
@@ -546,8 +1051,15 @@ public final class PurchaseService {
                     transaction.productID,
                     String(describing: error)
                 )
-                // Left unfinished, as before: StoreKit redelivers it.
-                emit(facts.event(kind: facts.updateKind, serverConfirmed: false))
+                // The backend may have recorded it anyway (its answer lost
+                // to a timeout): re-read, so the app sees what it holds.
+                if error.mayHaveReachedBackend {
+                    await refreshEntitlementsAfterTransactionUpdate(
+                        startedAfter: EntitlementsService.shared.readMark()
+                    )
+                }
+            case .alreadyInFlight, .ownedByAnotherUser:
+                break
             }
         case .unverified(let transaction, let error):
             os_log(
@@ -566,14 +1078,16 @@ public final class PurchaseService {
     }
 
     /// Re-read entitlements after the backend accepted a `Transaction.updates`
-    /// delivery (a renewal, a refund, a purchase from another device).
+    /// delivery (a renewal, a refund, a purchase from another device), or may
+    /// have: its post failed with a timeout, a dropped connection or a 5xx.
+    /// The read starts after `mark` (taken once the post had its answer).
     ///
     /// Never invalidates first. It used to, and `invalidate()` deletes the disk
     /// cache and the in-memory snapshot, so a renewal that landed on a bad
     /// connection left a paying subscriber with no entitlements until a later
     /// refresh succeeded. `refresh()` replaces the snapshot only on success.
-    internal func refreshEntitlementsAfterTransactionUpdate() async {
-        _ = try? await EntitlementsService.shared.refresh()
+    internal func refreshEntitlementsAfterTransactionUpdate(startedAfter mark: UInt64 = 0) async {
+        _ = try? await EntitlementsService.shared.refresh(startedAfter: mark)
     }
 
     private func fingerprint(subject: String, transactionId: String) -> String {
@@ -655,7 +1169,17 @@ public final class PurchaseService {
         // app's transfer setting.
         if silentSync { body["silent_sync"] = true }
         let data = try JSONSerialization.data(withJSONObject: body, options: [])
-        let response = try await http.postRaw(path: "/api/sdk/subscriptions/validate", body: data)
+        // The long write budget: one attempt may wait up to 60 s for the
+        // backend to read the store and record the purchase, instead of 20 s
+        // attempts inside a 30 s deadline that gave up while the server was
+        // still recording it. Retried only on a fast transient answer, which
+        // the backend allows: it records a transaction once however often it
+        // is posted (see `BackendHttpClient.defaultWriteDeadline`).
+        let response = try await http.postRaw(
+            path: Self.validatePath,
+            body: data,
+            budget: .idempotentWrite
+        )
         guard silentSync else { return .recorded }
         return Self.ownedElsewhere(in: response) ? .ownedByAnotherUser : .recorded
     }
@@ -711,11 +1235,44 @@ public final class PurchaseService {
     }
 }
 
+extension Error {
+    /// A failed backend write the backend may have applied anyway: a timeout
+    /// or a dropped connection (`networkError`, which the operation deadline
+    /// also throws) or a 5xx / 429 (`backendUnavailable`). A 4xx is the
+    /// backend's answer, and an error raised before sending reached nothing.
+    internal var mayHaveReachedBackend: Bool {
+        switch self as? PurchasesError {
+        case .networkError(let underlying)?:
+            // Blocked by the host's `NetworkAccess` gate: never sent.
+            return underlying != SwissKnife.NetworkAccess.blockedReason
+        case .backendUnavailable?: return true
+        default: return false
+        }
+    }
+}
+
+extension CustomerInfo {
+    /// Whether the backend grants what `productId` sells: an active
+    /// entitlement it is the product of, or an active subscription to it.
+    internal func grantsActiveAccess(from productId: String) -> Bool {
+        entitlements.active.values.contains { $0.productIdentifier == productId }
+            || activeSubscriptions.contains(productId)
+    }
+}
+
 /// A verified transaction from `Transaction.currentEntitlements`: what restore
 /// and sync post.
 internal struct EntitlementCandidate: Sendable {
     var facts: TransactionFacts
     var jws: String
+}
+
+/// A verified transaction from `Transaction.unfinished`: what the retries post
+/// and, once recorded, finish.
+internal struct UnfinishedTransaction: Sendable {
+    var facts: TransactionFacts
+    var jws: String
+    var finish: @Sendable () async -> Void
 }
 
 // MARK: - Bridge for StoreKit.VerificationResult

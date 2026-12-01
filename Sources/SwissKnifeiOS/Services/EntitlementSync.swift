@@ -40,12 +40,35 @@ extension SwissKnife {
         /// refund to the user even when it reaches the backend first.
         public var automaticAppAccountToken: Bool
 
+        /// What a purchase does when Apple completed it but the backend could
+        /// not record it (unreachable, an error answer, `NetworkAccess`
+        /// closed). `false` (the default): it returns its `PurchaseResult`
+        /// with `serverSyncPending`, and the SDK keeps posting the transaction
+        /// until the backend records it. `true`: it throws the backend's
+        /// error although the user was charged, as SDK 0.7.0 and older did;
+        /// the transaction is kept and retried the same way. The React Native
+        /// bridge sets `true` so its JavaScript contract is unchanged.
+        public var failPurchaseWhenServerSyncFails: Bool
+
+        /// How `Offering.metadata` flattens a non-string backend value.
+        /// `false` (the default): as JSON text (`true`, `["a"]`, `{"k":1}`),
+        /// which `Offering.decodeMetadata(_:forKey:)` reads back. `true`: the
+        /// text SDK 0.7.0 and older produced (`String(describing:)`: `1` for
+        /// `true`, Foundation's debug text for an array or object), byte for
+        /// byte. The React Native bridge sets `true` because a JavaScript app
+        /// may compare these strings.
+        public var legacyOfferingMetadata: Bool
+
         public init(
             syncEntitlementsAutomatically: Bool = true,
-            automaticAppAccountToken: Bool = true
+            automaticAppAccountToken: Bool = true,
+            failPurchaseWhenServerSyncFails: Bool = false,
+            legacyOfferingMetadata: Bool = false
         ) {
             self.syncEntitlementsAutomatically = syncEntitlementsAutomatically
             self.automaticAppAccountToken = automaticAppAccountToken
+            self.failPurchaseWhenServerSyncFails = failPurchaseWhenServerSyncFails
+            self.legacyOfferingMetadata = legacyOfferingMetadata
         }
     }
 }

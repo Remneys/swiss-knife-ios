@@ -1,9 +1,14 @@
 // packages/swiss-knife-ios/Sources/SwissKnifeiOS/CrashReporting/SKCrashReporting.swift
 //
 // Sentry-compatible crash reporting SDK for swiss-knife (iOS).
-// Captures NSExceptions, signal-based crashes, and breadcrumbs.
-// On next launch, any pending crash report is read and sent before
-// normal operation resumes.
+//
+// Crashes are captured by the vendored KSCrash engine (NativeCrashEngine.swift;
+// Mach exceptions, signals, C++ exceptions and NSExceptions, all threads,
+// binary images), which writes a JSON report inside the crashing process. On
+// the next launch each report is turned into an `SKErrorEvent`
+// (KSCrashReportConverter.swift) and sent through the same IngestClient queue
+// as every other event. Breadcrumbs, scope, sessions and the ANR watchdog live
+// here.
 
 import Foundation
 import Darwin
@@ -30,8 +35,18 @@ public struct SKStackFrame: Codable {
     public var colno: Int?
     public var instructionAddress: String?
     public var inApp: Bool
+    /// Runtime load address of the frame's binary image ("0x…"). With
+    /// `debugId` it is what lets the server symbolicate the frame from a dSYM.
+    public var imageAddr: String?
+    /// LC_UUID of the frame's binary image (the dSYM's UUID), lowercase.
+    public var debugId: String?
+    /// True when `instructionAddress` is a RETURN address (a caller frame):
+    /// the server looks it up one byte back, in the call instruction, as the
+    /// device's own symbolicator does. Unset on a frame whose address is the
+    /// instruction itself (a crashed thread's faulting PC).
+    public var adjustInstructionAddr: Bool?
 
-    public init(filename: String? = nil, function: String? = nil, module: String? = nil, lineno: Int? = nil, colno: Int? = nil, instructionAddress: String? = nil, inApp: Bool = true) {
+    public init(filename: String? = nil, function: String? = nil, module: String? = nil, lineno: Int? = nil, colno: Int? = nil, instructionAddress: String? = nil, inApp: Bool = true, imageAddr: String? = nil, debugId: String? = nil, adjustInstructionAddr: Bool? = nil) {
         self.filename = filename
         self.function = function
         self.module = module
@@ -39,6 +54,64 @@ public struct SKStackFrame: Codable {
         self.colno = colno
         self.instructionAddress = instructionAddress
         self.inApp = inApp
+        self.imageAddr = imageAddr
+        self.debugId = debugId
+        self.adjustInstructionAddr = adjustInstructionAddr
+    }
+}
+
+/// One binary image a stack points into (Sentry's `debug_meta.images[]`,
+/// camelCased): what the server needs to pick the right dSYM and slide the
+/// addresses into it.
+public struct SKDebugImage: Codable, Equatable {
+    /// "macho".
+    public var type: String?
+    /// LC_UUID, lowercase.
+    public var debugId: String?
+    /// The image's file name (no directory).
+    public var imageName: String?
+    /// Runtime load address, "0x…".
+    public var imageAddr: String?
+    public var imageSize: UInt64?
+    /// Link-time __TEXT vmaddr, "0x…".
+    public var imageVmAddr: String?
+    /// "arm64", "arm64e", "x86_64", …
+    public var arch: String?
+
+    public init(type: String? = "macho", debugId: String? = nil, imageName: String? = nil, imageAddr: String? = nil, imageSize: UInt64? = nil, imageVmAddr: String? = nil, arch: String? = nil) {
+        self.type = type
+        self.debugId = debugId
+        self.imageName = imageName
+        self.imageAddr = imageAddr
+        self.imageSize = imageSize
+        self.imageVmAddr = imageVmAddr
+        self.arch = arch
+    }
+}
+
+public struct SKDebugMeta: Codable, Equatable {
+    public var images: [SKDebugImage]
+
+    public init(images: [SKDebugImage]) {
+        self.images = images
+    }
+}
+
+/// One thread of a crashed process. The crashed thread is listed with
+/// `crashed: true` and no stack: its stack is the event's `stacktrace`.
+public struct SKThread: Codable {
+    public var id: Int
+    public var name: String?
+    public var crashed: Bool
+    public var current: Bool
+    public var stacktrace: [SKStackFrame]?
+
+    public init(id: Int, name: String? = nil, crashed: Bool = false, current: Bool = false, stacktrace: [SKStackFrame]? = nil) {
+        self.id = id
+        self.name = name
+        self.crashed = crashed
+        self.current = current
+        self.stacktrace = stacktrace
     }
 }
 
@@ -90,6 +163,16 @@ public struct SKErrorEvent: Codable {
     public var appVersion: String?
     public var bundleId: String?
     public var mechanism: String?
+    /// Images the stacks point into. Set on native crash reports.
+    public var debugMeta: SKDebugMeta?
+    /// Every thread of a crashed process (native crash reports only).
+    public var threads: [SKThread]?
+    /// Device / os / app of the run the event describes, when that is not the
+    /// current launch (a crash recovered on the next launch). Unset, the
+    /// server takes them from the envelope, which describes the current one.
+    public var contexts: [String: [String: String]]?
+    /// The build number (CFBundleVersion) of the run the event describes.
+    public var dist: String?
 
     public init(
         level: SKErrorLevel = .error,
@@ -413,6 +496,31 @@ internal final class ANRWatchdog: @unchecked Sendable {
     }
 }
 
+// MARK: - Persisted crash context
+
+/// What the next launch needs to know about this run to complete its crash
+/// report: breadcrumbs, scope, subject, config and session. Written on an
+/// ordinary thread whenever any of them change (nothing of ours runs at crash
+/// time), read once by the next launch's `start`. Envelope-redundant device
+/// fields are not kept: a KSCrash report carries the crashed run's own.
+/// Every field after `release` is optional so files written by older SDK
+/// versions still decode.
+struct SKPersistedCrashContext: Codable {
+    var breadcrumbs: [SKBreadcrumb]
+    var tags: [String: String]
+    var extra: [String: String]
+    var user: SKUser?
+    var environment: String?
+    var release: String?
+    var sessionId: String?
+    var sessionStartedAt: Date?
+    var sessionErrorCount: Int?
+    /// KSCrash run id of the run that wrote this file: it is paired with a
+    /// crash report only when the report carries the same run id. `nil` in a
+    /// file the SDK's former crash handler wrote.
+    var runId: String?
+}
+
 // MARK: - Main SDK
 
 public final class SKCrashReporting {
@@ -426,11 +534,26 @@ public final class SKCrashReporting {
         public var release: String?
         public var maxBreadcrumbs: Int
         public var enableAutoSessionTracking: Bool
+        /// Called with every error event before it is queued: captured
+        /// errors, messages and events, ANRs, and crashes. A crash is handed
+        /// to it at the next launch, inside `start(configuration:)` on the
+        /// caller's thread (a launch before the device's first unlock: on a
+        /// background thread once protected data is available), with the
+        /// breadcrumbs, scope and user saved before the crash. Return the
+        /// event (changed or not) to send it, `nil` to drop it.
         public var beforeSend: ((SKErrorEvent) -> SKErrorEvent?)?
+        /// Fraction of captured errors, messages and ANRs sent, from 0 to 1.
+        /// Crashes and `captureEvent` are not sampled.
         public var sampleRate: Double
         public var tracesSampleRate: Double
         /// ANR watchdog timeout in seconds. Set to 0 to disable. Default 5.0.
         public var anrTimeoutSeconds: TimeInterval
+        /// Install the native crash engine (KSCrash: Mach exceptions,
+        /// signals, C++ exceptions, NSExceptions). Default true. Turn it off
+        /// in an app whose other crash reporter must stay the only one;
+        /// reports already on disk are still sent. Never installed inside an
+        /// app extension, whatever this says.
+        public var enableNativeCrashHandler: Bool
 
         public init(
             apiKey: String,
@@ -442,7 +565,8 @@ public final class SKCrashReporting {
             beforeSend: ((SKErrorEvent) -> SKErrorEvent?)? = nil,
             sampleRate: Double = 1.0,
             tracesSampleRate: Double = 1.0,
-            anrTimeoutSeconds: TimeInterval = 5.0
+            anrTimeoutSeconds: TimeInterval = 5.0,
+            enableNativeCrashHandler: Bool = true
         ) {
             self.apiKey = apiKey
             self.serverURL = serverURL
@@ -454,6 +578,7 @@ public final class SKCrashReporting {
             self.sampleRate = sampleRate
             self.tracesSampleRate = tracesSampleRate
             self.anrTimeoutSeconds = anrTimeoutSeconds
+            self.enableNativeCrashHandler = enableNativeCrashHandler
         }
     }
 
@@ -488,7 +613,7 @@ public final class SKCrashReporting {
     private var anrLifecycleToken: UUID?
 
     /// Session-rotation observer token — re-persists crash context on
-    /// rotation so signal-path recovery closes the right session.
+    /// rotation so next-launch recovery closes the right session.
     private var sessionPersistToken: UUID?
 
     // MARK: - Identity-derived subject
@@ -507,17 +632,13 @@ public final class SKCrashReporting {
     // consumer. Crash reporting now does the same, through the single
     // `effectiveUser` resolution point below.
     //
-    // The pull cannot happen at crash time on every path.
+    // The pull cannot happen at crash time. Nothing of ours runs then:
+    // KSCrash's handlers write only their own report, and
     // `SwissKnife.Identity.current` reads through a `DispatchQueue.sync`,
-    // which is NOT async-signal-safe and must never be entered from a
-    // signal / Mach-exception handler. So the signal path never touches
-    // Identity at all: the resolved subject is baked into the on-disk
-    // `PersistedContext` snapshot ahead of time, on an ordinary thread,
-    // and the handler still writes nothing but a signal number and raw
-    // backtrace addresses. The NSException hook likewise reads only the
-    // cache below — never a fresh `Identity.current` — because taking a new
-    // lock on a thread that is already unwinding a fatal exception is how
-    // you turn a crash report into a hang.
+    // which must never be entered from a signal / Mach-exception handler.
+    // The resolved subject is baked into the on-disk `SKPersistedCrashContext`
+    // snapshot ahead of time, on an ordinary thread, and the next launch
+    // attaches it to the crash report.
 
     /// Identity-derived user id, resolved on an ordinary thread and cached
     /// so crash-time code paths never have to call into `Identity`.
@@ -528,8 +649,7 @@ public final class SKCrashReporting {
     /// notifies observers — `SwissKnife.configure(appUserID:)` seeds the id
     /// directly via `Identity._seedConfiguredUser`.
     ///
-    /// Stored under the scope lock; the NSException handler takes only a
-    /// non-blocking snapshot, and the signal handler never reads Swift state.
+    /// Stored under the scope lock.
     private var identityUserId: String? {
         get { scope.identityUserId }
         set { scope.identityUserId = newValue }
@@ -538,6 +658,32 @@ public final class SKCrashReporting {
     /// Identity-change observation token, so a repeated `start()` re-arms
     /// the observer instead of stacking duplicates.
     private var identityObserverToken: UUID?
+
+    /// The app-lifecycle breadcrumb / session-end observers, kept so a
+    /// repeated `start()` replaces them and `stop()` removes them.
+    private var lifecycleObserverTokens: [NSObjectProtocol] = []
+
+    // MARK: - Stop
+    //
+    // `stop()` is an opt-out that takes effect at once. The crash engine's
+    // handlers stay installed (KSCrash installs once per process, and putting
+    // the old handlers back would cut off a reporter that chained onto them
+    // since), but its fatal monitors are disabled: a crash writes nothing and
+    // only goes on to whoever was installed before. Every other way an event
+    // reaches the ingest queue or the disk checks `isStopped`, again on
+    // `queue` where it is written: a capture that passed the first check on
+    // another thread just before `stop()` must not land behind its discard.
+    // Before the first `start(...)` nothing changes: captures are sent as they
+    // always were.
+
+    private let stopLock = NSLock()
+    private var _stopped = false
+
+    /// `stop()` ran and no `start(...)` since.
+    internal var isStopped: Bool {
+        stopLock.lock(); defer { stopLock.unlock() }
+        return _stopped
+    }
 
     /// IngestClient seam — production wires the shared singleton; tests can
     /// swap a custom instance via `_setIngestForTesting` to assert on
@@ -551,135 +697,54 @@ public final class SKCrashReporting {
         return caches.appendingPathComponent("swiss-knife-crash", isDirectory: true)
     }()
 
-    private static let pendingCrashURL: URL = {
-        crashDirectory.appendingPathComponent("pending-crash.json")
+    /// KSCrash's install directory (its `Reports/`, `Data/` and sidecars).
+    private static let kscrashDirectory: URL = {
+        crashDirectory.appendingPathComponent("kscrash", isDirectory: true)
     }()
 
-    /// Signal marker file — written by async-signal-safe handler (just signal number)
-    private static let signalMarkerURL: URL = {
-        crashDirectory.appendingPathComponent("signal-marker")
-    }()
+    /// KSCrash names report files after this; it must never change, or the
+    /// next launch stops finding the reports the last one wrote.
+    private static let kscrashAppName = "swissknife"
 
     /// Persisted breadcrumbs/scope (written periodically during normal operation)
     private static let persistedContextURL: URL = {
         crashDirectory.appendingPathComponent("persisted-context.json")
     }()
 
-    // MARK: - Handler chaining state
-    //
-    // We are almost never the only crash reporter in the process. Sentry,
-    // Crashlytics, Bugsnag and hand-rolled handlers all install through the
-    // same two process-global slots: `NSSetUncaughtExceptionHandler` and
-    // `signal()`. Both are last-writer-wins. If we install without capturing
-    // and re-invoking what was there, whoever initialises last silently
-    // switches the other one off — the host ships two crash reporters and
-    // only ever sees crashes from one. Android already chains
-    // (`SKCrashReporting.kt` captures `Thread.getDefaultUncaughtExceptionHandler`
-    // and re-invokes it) and the RN JS layer chains through
-    // `_originalGlobalHandler`; iOS was the odd one out.
-    //
-    // Install-once is a hard requirement, not a nicety: a second `start(...)`
-    // would capture OUR OWN handler as "previous" and chain into infinite
-    // recursion at crash time.
-
-    /// The signals we install handlers for.
-    private static let handledSignals: [Int32] = [SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP]
-
-    /// Slot count for `previousSignalHandlers`. `NSIG` is 32 on Darwin; the
-    /// buffer is indexed by raw signal number so it must cover all of them.
-    private static let signalSlotCount = 64
-
-    /// Whatever `NSSetUncaughtExceptionHandler` held before we overwrote it.
-    /// `nil` means "nobody else was installed".
-    private static var previousUncaughtExceptionHandler:
-        (@convention(c) (NSException) -> Void)?
-
-    /// Previous `signal()` dispositions, indexed by signal number.
-    ///
-    /// A raw C buffer, NOT a Swift `Array`: the signal handler reads this and
-    /// a `UnsafeMutablePointer` load compiles to a plain pointer dereference
-    /// with no bounds-check machinery, no retain/release, and no allocation.
-    /// Only *real* handler addresses are stored — `SIG_DFL` (0), `SIG_IGN` (1)
-    /// and `SIG_ERR` (-1) are sentinels, not callable addresses, and are
-    /// filtered out at install time so the handler never has to reason about
-    /// them.
-    ///
-    /// The `static let` itself is lazily initialised via `swift_once`, which
-    /// is not formally async-signal-safe. It is forced during
-    /// `installSignalHandlers()`, i.e. strictly before any handler can be
-    /// entered, so by the time a signal arrives the once-token is already
-    /// satisfied and the access degrades to an atomic load + branch.
-    private static let previousSignalHandlers: UnsafeMutablePointer<sig_t?> = {
-        let buffer = UnsafeMutablePointer<sig_t?>.allocate(capacity: signalSlotCount)
-        buffer.initialize(repeating: nil, count: signalSlotCount)
-        return buffer
+    // Files the SDK's own crash handler wrote before the KSCrash engine
+    // replaced it. Read once on the first launch with this SDK (see
+    // `drainLegacyCrashFiles`), never written.
+    private static let legacyPendingCrashURL: URL = {
+        crashDirectory.appendingPathComponent("pending-crash.json")
     }()
-
-    /// Install-once guard for both global handler slots.
-    private static var crashHandlersInstalled = false
-
-    /// Sentinel bit patterns that `signal()` can return but that are not
-    /// callable: `SIG_DFL` = 0, `SIG_IGN` = 1, `SIG_ERR` = -1.
-    internal static func isCallableSignalHandler(_ handler: sig_t?) -> Bool {
-        guard let handler else { return false }
-        let raw = unsafeBitCast(handler, to: UInt.self)
-        return raw > 1 && raw != UInt.max
-    }
-
-    /// Invoke the handler that was installed for `signum` before us, if any.
-    ///
-    /// Called from inside the signal handler, AFTER our own async-signal-safe
-    /// marker + backtrace writes have completed — we may not get control back.
-    /// Whether the incumbent's handler is itself async-signal-safe is its
-    /// problem, not ours; not calling it is strictly worse (it reports
-    /// nothing at all).
-    ///
-    /// Split out of the handler body so it is directly testable: a test can
-    /// install a recording disposition, run `start(...)`, and call this — no
-    /// need to raise a real fatal signal inside the test process.
-    @discardableResult
-    internal static func chainPreviousSignalHandler(_ signum: Int32) -> Bool {
-        guard signum >= 0, Int(signum) < signalSlotCount else { return false }
-        guard let previous = previousSignalHandlers[Int(signum)] else { return false }
-        previous(signum)
-        return true
-    }
-
-    /// Test seam — drops the install-once guard and every captured handler so
-    /// a test can re-run `start(...)` from a known state. Production code MUST
-    /// NOT call this: it re-arms the self-chaining recursion the guard exists
-    /// to prevent.
-    internal static func _resetCrashHandlerInstallStateForTesting() {
-        crashHandlersInstalled = false
-        previousUncaughtExceptionHandler = nil
-        for i in 0..<signalSlotCount { previousSignalHandlers[i] = nil }
-    }
-
-    /// Test seam — what we captured for `signum` at install time.
-    internal static func _previousSignalHandlerForTesting(_ signum: Int32) -> sig_t? {
-        guard signum >= 0, Int(signum) < signalSlotCount else { return nil }
-        return previousSignalHandlers[Int(signum)]
-    }
-
-    /// Test seam — what we captured for the NSException slot at install time.
-    internal static func _previousUncaughtExceptionHandlerForTesting()
-        -> (@convention(c) (NSException) -> Void)? {
-        previousUncaughtExceptionHandler
-    }
-
-    /// Pre-allocated C string path for signal handler (no Swift allocation at crash time)
-    private static var signalMarkerPathCString: [CChar] = []
-    /// Pre-allocated C string path for backtrace binary file (signal handler writes raw addresses here)
-    private static var backtracePathCString: [CChar] = []
-    private static let backtraceFileURL: URL = {
+    private static let legacySignalMarkerURL: URL = {
+        crashDirectory.appendingPathComponent("signal-marker")
+    }()
+    private static let legacyBacktraceURL: URL = {
         crashDirectory.appendingPathComponent("backtrace-bin")
     }()
+
+    /// Set (on `queue`) once recovery has read the previous run's persisted
+    /// context (`recoverPendingCrashes`: in `start`, or after the first
+    /// unlock). Until then nothing may overwrite it: a breadcrumb added
+    /// before `start` would otherwise replace the crashed run's context with
+    /// this one's, and the crash would lose its breadcrumbs and user.
+    private var previousRunRecovered = false
+
+    /// Guards `recoveryPending` and `recoveryObservers`, and is held for the
+    /// whole of a recovery so two can never read the same reports.
+    private let recoveryLock = NSLock()
+    /// Set by `start`; cleared once the previous runs' crashes were read.
+    private var recoveryPending = false
+    /// Observers that retry a recovery `start` had to put off.
+    private var recoveryObservers: [NSObjectProtocol] = []
 
     private init() {}
 
     // MARK: - Start
 
     public func start(configuration: Configuration) {
+        stopLock.lock(); _stopped = false; stopLock.unlock()
         self.configuration = configuration
         self.breadcrumbs = RingBuffer(capacity: configuration.maxBreadcrumbs)
 
@@ -718,52 +783,32 @@ public final class SKCrashReporting {
             withIntermediateDirectories: true
         )
 
-        // Pre-allocate C string paths for the signal handler (async-signal-safe)
-        SKCrashReporting.signalMarkerPathCString = SKCrashReporting.signalMarkerURL.path.utf8CString.map { $0 }
-        SKCrashReporting.backtracePathCString = SKCrashReporting.backtraceFileURL.path.utf8CString.map { $0 }
-
-        // Send any crash from previous session (signal marker or pending JSON).
-        // Both paths enqueue the recovered events onto IngestClient's DISK
-        // queue (via sendEvent → queue.async) — but IngestClient only drains
-        // at ≥batchSize items, on reachability regain, or on
-        // didEnterBackground, so without a kick a recovered crash would sit
-        // on disk for the whole next session. Schedule a launch-time flush
-        // BEHIND the recovery enqueues on the same serial queue, so the items
-        // are on the ingest queue before the drain starts.
-        //
-        // The NSException report is recovered FIRST: whether the signal report
-        // is a duplicate depends on that report having actually been read,
-        // decoded and enqueued (see `isNSExceptionAbortDuplicate`).
-        let recoveredNSExceptionAt = flushPendingCrash()
-        let recoveredSignalCrash = flushSignalMarker(recoveredNSExceptionAt: recoveredNSExceptionAt)
-        if recoveredSignalCrash || recoveredNSExceptionAt != nil {
-            queue.async { [ingest] in
-                ingest.scheduleImmediateFlush()
-            }
+        // Arm the crash engine before anything else runs, so a crash during
+        // recovery below is itself captured. Once per process: KSCrash keeps
+        // its handlers for the life of the process and answers a second
+        // install with "already installed". With the engine off, the reports
+        // an earlier launch wrote are still read (and sent, and deleted).
+        if configuration.enableNativeCrashHandler {
+            SKCrashReporting.installCrashCapture()
+        } else if !NativeCrashEngine.isAppExtension {
+            NativeCrashEngine.openStore(at: SKCrashReporting.kscrashDirectory, appName: SKCrashReporting.kscrashAppName)
         }
 
-        // Install handlers — exactly once per process. A second pass would
-        // capture OUR OWN handlers as "previous" and chain into infinite
-        // recursion the next time the app crashes. `start(...)` is otherwise
-        // safe to call repeatedly (config/breadcrumb capacity are re-applied
-        // above, recovery re-runs).
-        if !SKCrashReporting.crashHandlersInstalled {
-            SKCrashReporting.crashHandlersInstalled = true
-            installUncaughtExceptionHandler()
-            installSignalHandlers()
-        } else {
-            // Still refresh the on-disk context — the signal path can only
-            // recover what was persisted before the crash.
-            queue.async { [weak self] in self?.persistContextToDisk() }
+        // Send the previous runs' crashes, now or, before the device's first
+        // unlock, once protected data is available (`recoverPendingCrashes`).
+        recoveryLock.lock()
+        recoveryPending = true
+        recoveryLock.unlock()
+        if !recoverPendingCrashes() {
+            retryRecoveryWhenProtectedDataIsAvailable()
         }
 
-        // Fix for the signal-path crashed-session gap: session context must
-        // already be ON DISK when a signal fires (the handler is restricted
-        // to async-signal-safe calls, so it cannot persist anything itself).
-        // `installSignalHandlers()` persists once at install time; this
-        // observer re-persists whenever the session rotates (foreground after
-        // background timeout) so next-launch recovery always closes the
-        // session that actually crashed.
+        // Session context must already be ON DISK when the process crashes:
+        // nothing of ours runs at crash time (KSCrash writes only its own
+        // report), so the next launch closes the crashed session from the
+        // persisted copy. Re-persist whenever the session rotates (foreground
+        // after background timeout) so that copy is always the session that
+        // actually crashed.
         if let token = sessionPersistToken {
             Session.shared.removeObserver(token)
         }
@@ -772,12 +817,11 @@ public final class SKCrashReporting {
             self.queue.async { self.persistContextToDisk() }
         }
 
-        // Keep the crash-time identity cache fresh, and re-persist the
-        // on-disk snapshot, whenever the host logs in / out. This is what
-        // makes `start()` → `logIn(...)` ordering work for the signal path,
-        // where nothing may consult Identity at crash time. The change
-        // payload carries the new snapshot, so the observer never has to
-        // re-enter `Identity` to read it back.
+        // Keep the identity cache fresh, and re-persist the on-disk snapshot,
+        // whenever the host logs in / out. This is what makes `start()` →
+        // `logIn(...)` ordering work for crash reports, which take their
+        // subject from that snapshot. The change payload carries the new
+        // snapshot, so the observer never has to re-enter `Identity`.
         if let token = identityObserverToken {
             SwissKnife.Identity.removeObserver(token)
         }
@@ -803,13 +847,123 @@ public final class SKCrashReporting {
         }
     }
 
+    /// Install the native crash engine without starting anything else:
+    /// crashes from here on are written to disk, and sent once `start` runs
+    /// (on this launch or a later one). `start` calls it too. Idempotent and
+    /// process-wide; a no-op inside an app extension.
+    ///
+    /// For hosts that configure crash reporting late (React Native starts it
+    /// from JavaScript): arming earlier catches crashes before that point.
+    @discardableResult
+    public static func installCrashCapture() -> Bool {
+        guard !NativeCrashEngine.isAppExtension else { return false }
+        switch NativeCrashEngine.install(at: kscrashDirectory, appName: kscrashAppName) {
+        case .installed, .alreadyInstalled:
+            // After `stop()` capture stays off until `start(...)` (which
+            // clears the stop before it calls this).
+            NativeCrashEngine.setCaptureEnabled(!shared.isStopped)
+            return true
+        case .failed:
+            return false
+        }
+    }
+
+    /// Whether the native crash engine is installed in this process.
+    public static var isCrashCaptureInstalled: Bool {
+        NativeCrashEngine.isInstalled
+    }
+
+    /// Stop crash and error reporting now, without waiting for the next
+    /// launch: for a user who opts out.
+    ///
+    /// After it returns nothing new is captured or queued: the crash engine's
+    /// monitors are disabled (its handlers stay installed but only pass a
+    /// crash on to a reporter installed before this SDK), `captureError` /
+    /// `captureException` / `captureMessage` / `captureEvent` /
+    /// `captureUserFeedback` and breadcrumbs are dropped, the ANR watchdog,
+    /// session tracking and a crash recovery waiting for the first unlock
+    /// stop, every crash report on disk is deleted (this run's crash context
+    /// with its breadcrumbs, scope and user, KSCrash's stored reports and the
+    /// files the SDK's former handler left, so no later launch uploads a crash
+    /// captured before the opt-out), and the crash reports, errors, ANRs,
+    /// feedback and session events already queued for upload are dropped,
+    /// with the ones captured just before the call
+    /// (`SwissKnife.discardQueuedTelemetry([.crashes])`). A batch already
+    /// being uploaded cannot be recalled. `start(configuration:)` turns
+    /// reporting back on.
+    public func stop() {
+        stopLock.lock(); _stopped = true; stopLock.unlock()
+        NativeCrashEngine.setCaptureEnabled(false)
+        stopANRWatchdog()
+        let nc = NotificationCenter.default
+        for token in lifecycleObserverTokens { nc.removeObserver(token) }
+        lifecycleObserverTokens = []
+        if let token = sessionPersistToken {
+            Session.shared.removeObserver(token)
+            sessionPersistToken = nil
+        }
+        if let token = identityObserverToken {
+            SwissKnife.Identity.removeObserver(token)
+            identityObserverToken = nil
+        }
+        recoveryLock.lock()
+        recoveryPending = false
+        let observers = recoveryObservers
+        recoveryObservers = []
+        recoveryLock.unlock()
+        observers.forEach { nc.removeObserver($0) }
+        // Now, so a `start` right after recovers nothing and a flush sends
+        // nothing, and again behind what is already on the reporter's queue,
+        // so a persist or an event in flight cannot outlive the opt-out.
+        let crashTypes = SwissKnife.TelemetryKind.crashes.ingestTypes
+        SKCrashReporting.removeCrashFiles()
+        ingest.discard(types: crashTypes)
+        queue.async { [ingest] in
+            SKCrashReporting.removeCrashFiles()
+            ingest.discard(types: crashTypes)
+        }
+    }
+
+    /// The ingest queue, once every event already captured has reached it.
+    /// For `SwissKnife.discardQueuedTelemetry`.
+    internal func settledIngest() -> IngestClient {
+        queue.sync {}
+        return ingest
+    }
+
+    /// Delete every crash report this reporter keeps for a later launch:
+    /// KSCrash's stored reports, the files the SDK's former handler left, and
+    /// the context snapshot. Waits for work already on the reporter's queue
+    /// first, so an event captured just before is on the ingest queue (where
+    /// the caller discards it) rather than written after.
+    internal func discardCrashFiles() {
+        queue.sync { SKCrashReporting.removeCrashFiles() }
+    }
+
+    private static func removeCrashFiles() {
+        for url in [legacyPendingCrashURL, legacySignalMarkerURL, legacyBacktraceURL, persistedContextURL] {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if !NativeCrashEngine.isAppExtension {
+            NativeCrashEngine.deleteAllReports(at: kscrashDirectory, appName: kscrashAppName)
+        }
+    }
+
     // MARK: - Sampling & beforeSend
 
+    /// `sampleRate`, then the host's `beforeSend`. `nil` drops the event.
     private func applyBeforeSend(_ event: SKErrorEvent) -> SKErrorEvent? {
         guard let config = configuration else { return event }
         if config.sampleRate < 1.0 && Double.random(in: 0...1) > config.sampleRate { return nil }
-        if let hook = config.beforeSend { return hook(event) }
-        return event
+        return applyBeforeSendHook(event)
+    }
+
+    /// The host's `beforeSend` alone, for the events `sampleRate` has never
+    /// applied to: crashes recovered at launch and `captureEvent`. `nil`
+    /// drops the event.
+    private func applyBeforeSendHook(_ event: SKErrorEvent) -> SKErrorEvent? {
+        guard let hook = configuration?.beforeSend else { return event }
+        return hook(event)
     }
 
     // MARK: - Public API
@@ -863,8 +1017,9 @@ public final class SKCrashReporting {
         email: String? = nil,
         comments: String
     ) {
-        guard configuration != nil else { return }
-        queue.async { [ingest] in
+        guard configuration != nil, !isStopped else { return }
+        queue.async { [weak self, ingest] in
+            guard self?.isStopped == false else { return }
             var body: [String: Any] = [
                 "eventId": eventId,
                 "comments": comments,
@@ -893,7 +1048,8 @@ public final class SKCrashReporting {
         if e.release == nil { e.release = configuration?.release }
         applyDeviceContext(to: &e)
         applyScope(to: &e)
-        sendEvent(e)
+        guard let finalEvent = applyBeforeSendHook(e) else { return }
+        sendEvent(finalEvent)
     }
 
     /// Flush all pending operations (queued error/message events).
@@ -914,6 +1070,7 @@ public final class SKCrashReporting {
     }
 
     public func addBreadcrumb(_ breadcrumb: SKBreadcrumb) {
+        if isStopped { return }
         queue.async { [weak self] in
             guard let self else { return }
             self.breadcrumbs.append(breadcrumb)
@@ -1063,7 +1220,9 @@ public final class SKCrashReporting {
     /// flush time — we DO NOT duplicate those here, the domain payload
     /// is pure crash data only.
     private func sendEvent(_ event: SKErrorEvent) {
-        queue.async { [ingest] in
+        if isStopped { return }
+        queue.async { [weak self, ingest] in
+            guard self?.isStopped == false else { return }
             do {
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .iso8601
@@ -1083,8 +1242,9 @@ public final class SKCrashReporting {
     /// `error_batch` item — saves the server one envelope parse per crash
     /// when the host accumulated many fatals.
     private func sendBatch(_ events: [SKErrorEvent]) {
-        guard !events.isEmpty else { return }
-        queue.async { [ingest] in
+        guard !events.isEmpty, !isStopped else { return }
+        queue.async { [weak self, ingest] in
+            guard self?.isStopped == false else { return }
             do {
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .iso8601
@@ -1104,46 +1264,21 @@ public final class SKCrashReporting {
 
     // MARK: - Context Persistence (breadcrumbs + scope → disk)
 
-    /// Persisted context structure for recovery after signal crashes.
-    /// Envelope-redundant device fields (`deviceModel`, `osVersion`,
-    /// `appVersion`, `bundleId`) used to be persisted here too — dropped
-    /// since `ContextSnapshot.device` carries them at flush time and the
-    /// signal-recovered crash flows through the same IngestClient path.
-    /// `environment` / `release` are SDK-config specific (not envelope-derived)
-    /// and stay.
-    private struct PersistedContext: Codable {
-        var breadcrumbs: [SKBreadcrumb]
-        var tags: [String: String]
-        var extra: [String: String]
-        var user: SKUser?
-        var environment: String?
-        var release: String?
-        // Session context for the signal-path crashed-session close. The
-        // NSException hook marks the session "crashed" at crash time, but a
-        // signal handler is restricted to async-signal-safe calls and cannot
-        // — so we persist the live session's identity PROACTIVELY (handler
-        // install, session rotation, every periodic persist) and, on
-        // next-launch signal recovery, send the session-crashed close from
-        // these fields. All optional so context files written by older SDK
-        // versions still decode.
-        var sessionId: String?
-        var sessionStartedAt: Date?
-        var sessionErrorCount: Int?
-    }
-
-    /// Called periodically (every N breadcrumbs, on scope change) to persist
-    /// crash context so the signal handler doesn't need to touch Swift runtime.
+    /// Called periodically (every N breadcrumbs, on scope change, session
+    /// rotation and identity change) so the next launch can attach this
+    /// run's breadcrumbs, scope, user and session to its crash report:
+    /// nothing of ours runs at crash time.
     private func persistContextToDisk() {
-        // Always invoked from `queue.async` — an ordinary thread, never a
-        // signal handler — so pulling from Identity here is safe. It is also
-        // the ONLY place the signal path can learn who the user was: the
-        // handler itself may not call `Identity.current` (DispatchQueue.sync
-        // is not async-signal-safe), so the subject has to be resolved into
-        // this snapshot ahead of the crash.
+        // Never before `start` has read the previous run's copy (see
+        // `previousRunRecovered`), and a stopped reporter keeps nothing on
+        // disk (see `stop()`).
+        guard previousRunRecovered, !isStopped else { return }
+        // Always invoked from `queue.async`, an ordinary thread, so pulling
+        // from Identity here is safe.
         refreshIdentityUserId()
         let session = Session.shared.current
         let scopeSnapshot = scope.snapshot()
-        let ctx = PersistedContext(
+        let ctx = SKPersistedCrashContext(
             breadcrumbs: breadcrumbs.snapshot(),
             tags: scopeSnapshot.tags,
             extra: scopeSnapshot.extra,
@@ -1152,7 +1287,8 @@ public final class SKCrashReporting {
             release: configuration?.release,
             sessionId: session.id,
             sessionStartedAt: session.startedAt,
-            sessionErrorCount: sessionErrorCount
+            sessionErrorCount: sessionErrorCount,
+            runId: NativeCrashEngine.isInstalled ? NativeCrashEngine.runID : nil
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -1160,30 +1296,162 @@ public final class SKCrashReporting {
         try? data.write(to: SKCrashReporting.persistedContextURL, options: .atomic)
     }
 
-    // MARK: - Pending Crash (disk)
-
-    /// Returns the crash instant (the file's mtime) when a pending
-    /// NSException crash was recovered and enqueued, `nil` otherwise. `start()`
-    /// uses it to trigger the launch-time ingest flush and to pair the report
-    /// with the SIGABRT the same crash left behind.
-    private func flushPendingCrash() -> Date? {
-        let url = SKCrashReporting.pendingCrashURL
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else { return nil }
-        let crashedAt = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-
-        // Delete before sending to avoid re-sending on failure (best-effort delivery)
-        try? FileManager.default.removeItem(at: url)
-
-        guard configuration != nil else { return nil }
-        // The crash JSON on disk is a single SKErrorEvent. Decode and
-        // re-enqueue through IngestClient so retry / batching / context
-        // stamping all happen uniformly with live errors.
+    private func readPersistedContext() -> SKPersistedCrashContext? {
+        guard let data = try? Data(contentsOf: SKCrashReporting.persistedContextURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let event = try? decoder.decode(SKErrorEvent.self, from: data) else { return nil }
-        sendEvent(event)
-        return crashedAt ?? Date.distantPast
+        return try? decoder.decode(SKPersistedCrashContext.self, from: data)
+    }
+
+    // MARK: - Crash recovery (next launch)
+
+    /// What UIKit posts when protected data becomes readable: the first
+    /// unlock after a reboot (and every unlock, for an app whose default
+    /// protection class is `complete`). Elsewhere, the same name, which only
+    /// the crash probe posts.
+    #if canImport(UIKit) && os(iOS)
+    internal static let protectedDataAvailableNotification = UIApplication.protectedDataDidBecomeAvailableNotification
+    #else
+    internal static let protectedDataAvailableNotification = Notification.Name("UIApplicationProtectedDataDidBecomeAvailable")
+    #endif
+
+    /// Whether a file of the app's default data-protection class can be
+    /// created in `directory` now. False before the device's first unlock
+    /// after a reboot, when a background launch (location, VoIP, Bluetooth,
+    /// a background task) can run: KSCrash's directory (protection none) is
+    /// readable then, but the persisted context and the ingest queue (default
+    /// class) can be neither read nor written. Asked of the file system
+    /// itself, so it holds on any thread and in any protection setup.
+    internal static func protectedDataAvailable(in directory: URL) -> Bool {
+        let probe = directory.appendingPathComponent(".protected-data-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: probe.path, contents: nil) else { return false }
+        try? FileManager.default.removeItem(at: probe)
+        return true
+    }
+
+    /// Send the previous runs' crashes if `start` asked for it and they can
+    /// be sent whole: only once the crashed run's context can be read and the
+    /// event can be queued. A launch before the first unlock leaves every
+    /// report on disk, and the crashed run's context with it (nothing is
+    /// persisted until this ran, see `previousRunRecovered`). Returns false
+    /// while recovery has to wait.
+    @discardableResult
+    private func recoverPendingCrashes() -> Bool {
+        recoveryLock.lock()
+        defer { recoveryLock.unlock() }
+        guard recoveryPending else { return true }
+        guard SKCrashReporting.protectedDataAvailable(in: SKCrashReporting.crashDirectory) else { return false }
+        recoveryPending = false
+
+        // Recovery enqueues onto IngestClient's DISK queue (via sendEvent →
+        // queue.async), but IngestClient only drains at ≥batchSize items, on
+        // reachability regain, or on didEnterBackground, so without a kick a
+        // recovered crash would sit on disk for the whole next session.
+        // Schedule a flush BEHIND the recovery enqueues on the same serial
+        // queue, so the items are on the ingest queue before the drain starts.
+        if recoverPreviousRunCrashes() {
+            queue.async { [ingest] in
+                ingest.scheduleImmediateFlush()
+            }
+        }
+
+        // From here on the on-disk context is THIS run's: the next launch
+        // pairs it with this run's crash report by KSCrash run id.
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.previousRunRecovered = true
+            self.persistContextToDisk()
+        }
+        return true
+    }
+
+    /// A launch before the first unlock usually keeps running once the user
+    /// unlocks; its crashes go then, not at the next cold launch.
+    private func retryRecoveryWhenProtectedDataIsAvailable() {
+        recoveryLock.lock()
+        defer { recoveryLock.unlock() }
+        guard recoveryObservers.isEmpty else { return }
+        var names = [SKCrashReporting.protectedDataAvailableNotification]
+        #if canImport(UIKit) && os(iOS)
+        // The app comes to the foreground only on an unlocked device.
+        names.append(UIApplication.didBecomeActiveNotification)
+        #endif
+        recoveryObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                // Off the posting thread: recovery reads files and runs the
+                // host's beforeSend.
+                DispatchQueue.global(qos: .utility).async { self?.retryPendingRecovery() }
+            }
+        }
+    }
+
+    private func retryPendingRecovery() {
+        guard recoverPendingCrashes() else { return }
+        recoveryLock.lock()
+        let observers = recoveryObservers
+        recoveryObservers = []
+        recoveryLock.unlock()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    /// Send every crash the previous runs left on disk: KSCrash's reports,
+    /// then any files the SDK's former handler wrote. Runs from
+    /// `recoverPendingCrashes` (inside `start` on the host's thread, or later
+    /// once protected data is available), before this run persists its own
+    /// context. Returns true when anything was enqueued.
+    private func recoverPreviousRunCrashes() -> Bool {
+        let context = readPersistedContext()
+        var recovered = false
+        for id in NativeCrashEngine.reportIDs() {
+            let json = NativeCrashEngine.readReport(id)
+            // Deleted BEFORE it is converted: a report that crashes the
+            // converter must not crash every launch after it.
+            NativeCrashEngine.deleteReport(id)
+            guard let json else { continue }
+            recovered = recoverCrashReport(json, context: context) || recovered
+        }
+        NativeCrashEngine.cleanupSidecars()
+        recovered = drainLegacyCrashFiles(context: context) || recovered
+        return recovered
+    }
+
+    /// One KSCrash report → one event, plus the crashed session's close.
+    private func recoverCrashReport(_ json: Data, context: SKPersistedCrashContext?) -> Bool {
+        guard configuration != nil,
+              let report = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] else { return false }
+        // The persisted context belongs to this report only when both carry
+        // the same KSCrash run id.
+        let runID = KSCrashReportConverter.runID(of: report)
+        let paired: SKPersistedCrashContext? = {
+            guard let context, let ctxRun = context.runId, !ctxRun.isEmpty, ctxRun == runID else { return nil }
+            return context
+        }()
+        guard let output = KSCrashReportConverter.convert(
+            report: report,
+            inputs: .init(
+                context: paired,
+                fallbackEnvironment: configuration?.environment,
+                fallbackRelease: configuration?.release
+            )
+        ) else { return false }
+
+        // The host's beforeSend sees crashes too (no sampling: a crash is
+        // never sampled away). A nil drops the report; the session close
+        // below still counts the crash (it carries no event data).
+        let event = applyBeforeSendHook(output.event)
+        if let event { sendEvent(event) }
+
+        if let paired, let sessionId = paired.sessionId {
+            sendRecoveredCrashedSession(
+                sessionId: sessionId,
+                startedAt: paired.sessionStartedAt,
+                errorsCount: paired.sessionErrorCount ?? 0,
+                crashedAt: output.crashedAt ?? Date(),
+                environment: output.event.environment,
+                release: output.event.release
+            )
+        }
+        return event != nil
     }
 
     /// How long after the NSException report was written its `abort()` tail
@@ -1192,26 +1460,12 @@ public final class SKCrashReporting {
     /// a second in practice. A relaunch plus a new crash cannot fit inside it.
     internal static let nsExceptionAbortPairingWindow: TimeInterval = 10
 
-    /// Whether a recovered signal report is the `abort()` tail of an uncaught
-    /// NSException, and must therefore be dropped.
-    ///
-    /// An uncaught NSException does not end the process by itself: the ObjC
-    /// runtime calls our handler, which writes `pending-crash.json`, and then
-    /// `abort()`s, which raises SIGABRT and runs our signal handler too. Both
-    /// used to be reported, so every NSException crash arrived as TWO events —
-    /// the real one and a "Signal 6" that grouped into its own issue.
-    ///
-    /// The signal report is dropped only when ALL of these hold, so a crash is
-    /// never left with zero events:
-    /// - the signal is SIGABRT (any other signal is a separate fault);
-    /// - the NSException report was actually recovered — read, decoded and
-    ///   enqueued (`recoveredNSExceptionAt != nil`). If the handler died before
-    ///   finishing the write, or the file no longer decodes, the signal report
-    ///   is the only record and is kept;
-    /// - the two files belong to the same crash: the NSException report was
-    ///   written at most `nsExceptionAbortPairingWindow` before the signal
-    ///   marker. A stale report left by an earlier run (e.g. unreadable during
-    ///   a locked-device relaunch) cannot swallow a later, unrelated abort().
+    /// Whether a legacy signal report is the `abort()` tail of an uncaught
+    /// NSException the same legacy handler also recorded, and must therefore
+    /// be dropped. The former handler wrote BOTH for one crash. Dropped only
+    /// when the signal is SIGABRT, the NSException report was actually
+    /// recovered, and it was written at most `nsExceptionAbortPairingWindow`
+    /// before the signal marker.
     internal static func isNSExceptionAbortDuplicate(
         signal: Int32?,
         recoveredNSExceptionAt: Date?,
@@ -1224,157 +1478,152 @@ public final class SKCrashReporting {
         return gap >= -1 && gap <= nsExceptionAbortPairingWindow
     }
 
-    /// On next launch, read the signal marker file + backtrace binary +
-    /// persisted context and construct a full crash event to send.
-    /// The async-signal-safe signal handler writes the signal number to the
-    /// marker and raw backtrace addresses to the backtrace-bin file.
-    /// Returns `true` when a signal crash was recovered and enqueued —
-    /// `start()` uses this to trigger the launch-time ingest flush.
-    private func flushSignalMarker(recoveredNSExceptionAt: Date? = nil) -> Bool {
-        let markerURL = SKCrashReporting.signalMarkerURL
-        let contextURL = SKCrashReporting.persistedContextURL
-        let backtraceURL = SKCrashReporting.backtraceFileURL
-        guard FileManager.default.fileExists(atPath: markerURL.path),
-              let markerData = try? Data(contentsOf: markerURL) else { return false }
+    /// Value of `extra["crash_engine"]` on a signal crash the former handler
+    /// wrote. The server strips such an event's frames to bare addresses.
+    internal static let legacyEngineTag = "legacy_signal_handler"
 
-        // The marker's mtime approximates the crash instant — grab it before
-        // deleting the file so the recovered session close below can report a
-        // real duration instead of measuring across the relaunch gap.
-        let crashedAt = (try? FileManager.default.attributesOfItem(atPath: markerURL.path))?[.modificationDate] as? Date ?? Date()
+    /// Value of `extra["crash_engine"]` on an uncaught NSException the former
+    /// handler wrote. Its frames were named inside the crashing process, so
+    /// they keep their names: it must never carry `legacyEngineTag`.
+    internal static let legacyNSExceptionEngineTag = "legacy_nsexception_handler"
 
-        // Delete marker immediately
-        try? FileManager.default.removeItem(at: markerURL)
-
-        let signalString = String(data: markerData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
-
-        // The SIGABRT that follows an uncaught NSException is the same crash
-        // the NSException handler already recorded (pending-crash.json, just
-        // sent by `flushPendingCrash`) — including its crashed-session close,
-        // which that handler sends at crash time. Drop the whole signal report
-        // and its artifacts rather than emitting a second, worse event.
-        if SKCrashReporting.isNSExceptionAbortDuplicate(
-            signal: Int32(signalString),
-            recoveredNSExceptionAt: recoveredNSExceptionAt,
-            signalAt: crashedAt
-        ) {
-            try? FileManager.default.removeItem(at: backtraceURL)
-            try? FileManager.default.removeItem(at: contextURL)
-            return false
+    /// The first launch with this SDK may find a crash the SDK's former
+    /// handler wrote. Each file is read once, sent, and deleted:
+    ///
+    /// - `pending-crash.json`: an NSException event built inside the crashing
+    ///   process from its own call stack symbols. Sent with its names, marked
+    ///   `crash_engine: legacy_nsexception_handler` (never the signal
+    ///   handler's marker, which makes the server drop frame names).
+    /// - `signal-marker` + `backtrace-bin`: a signal number and raw return
+    ///   addresses. The former handler named them with `dladdr` in the NEXT
+    ///   process, under another ASLR slide: plausible, wrong names. They are
+    ///   sent as bare addresses, with no function, module or image (nothing
+    ///   left can symbolicate them), marked `crash_engine:
+    ///   legacy_signal_handler`, so the crash still counts and still carries
+    ///   its breadcrumbs and session.
+    private func drainLegacyCrashFiles(context: SKPersistedCrashContext?) -> Bool {
+        let fm = FileManager.default
+        func mtime(_ url: URL) -> Date? {
+            (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
         }
+        // A context the former SDK wrote has no run id.
+        let legacyContext = context?.runId == nil ? context : nil
+        var recovered = false
 
-        // Build event from persisted context (if available)
-        var event = SKErrorEvent(level: .fatal)
-        event.exceptionType = "Signal"
-        event.exceptionValue = "Signal \(signalString)"
-        event.mechanism = "signal"
-
-        // Read backtrace binary file and resolve addresses using dladdr()
-        if let btData = try? Data(contentsOf: backtraceURL), btData.count >= MemoryLayout<Int32>.size * 2 {
-            event.stacktrace = readBacktraceFile(btData)
-            try? FileManager.default.removeItem(at: backtraceURL)
-        }
-
-        var recoveredSessionId: String?
-        var recoveredSessionStartedAt: Date?
-        var recoveredErrorCount = 0
-        if let contextData = try? Data(contentsOf: contextURL) {
+        var nsExceptionAt: Date?
+        let pendingURL = SKCrashReporting.legacyPendingCrashURL
+        if let data = try? Data(contentsOf: pendingURL) {
+            let at = mtime(pendingURL)
+            try? fm.removeItem(at: pendingURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            if let ctx = try? decoder.decode(PersistedContext.self, from: contextData) {
-                event.breadcrumbs = ctx.breadcrumbs
-                event.tags = ctx.tags.isEmpty ? nil : ctx.tags
-                event.extra = ctx.extra.isEmpty ? nil : ctx.extra
-                event.user = ctx.user
-                event.environment = ctx.environment
-                event.release = ctx.release
-                recoveredSessionId = ctx.sessionId
-                recoveredSessionStartedAt = ctx.sessionStartedAt
-                recoveredErrorCount = ctx.sessionErrorCount ?? 0
+            if configuration != nil, var event = try? decoder.decode(SKErrorEvent.self, from: data) {
+                var extra = event.extra ?? [:]
+                extra["crash_engine"] = SKCrashReporting.legacyNSExceptionEngineTag
+                event.extra = extra
+                // Through the host's `beforeSend` like every live event: the
+                // report was written inside the crash handler, where the hook
+                // could not run. Not sampled. A report the hook drops still
+                // counts as recovered, so its abort() tail is not sent in its
+                // place.
+                if let finalEvent = applyBeforeSendHook(event) {
+                    sendEvent(finalEvent)
+                    recovered = true
+                }
+                nsExceptionAt = at ?? .distantPast
             }
         }
 
-        // Clean up persisted context
-        try? FileManager.default.removeItem(at: contextURL)
+        let markerURL = SKCrashReporting.legacySignalMarkerURL
+        let backtraceURL = SKCrashReporting.legacyBacktraceURL
+        guard let marker = try? Data(contentsOf: markerURL) else {
+            try? fm.removeItem(at: backtraceURL)
+            return recovered
+        }
+        let crashedAt = mtime(markerURL) ?? Date()
+        let backtrace = try? Data(contentsOf: backtraceURL)
+        try? fm.removeItem(at: markerURL)
+        try? fm.removeItem(at: backtraceURL)
+        guard configuration != nil else { return recovered }
 
-        // Fill in defaults from current config if context was missing
-        if event.environment == nil { event.environment = configuration?.environment }
-        if event.release == nil { event.release = configuration?.release }
-        // `ctx.user` is the authoritative subject — it was resolved (explicit
-        // override merged over the Identity id) on an ordinary thread during
-        // the run that crashed. Only when there was no context on disk at all
-        // do we fall back to whoever this launch believes the user is. Runs
-        // inside `start()`, on an ordinary thread.
-        if event.user == nil {
-            refreshIdentityUserId()
-            event.user = effectiveUser
+        let signalString = String(data: marker, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
+        if SKCrashReporting.isNSExceptionAbortDuplicate(
+            signal: Int32(signalString),
+            recoveredNSExceptionAt: nsExceptionAt,
+            signalAt: crashedAt
+        ) {
+            return recovered
         }
 
-        // Send it
-        sendEvent(event)
+        var event = SKErrorEvent(level: .fatal)
+        event.timestamp = crashedAt
+        event.exceptionType = "Signal"
+        event.exceptionValue = "Signal \(signalString)"
+        event.mechanism = "signal"
+        let addresses = backtrace.map(SKCrashReporting.legacyBacktraceAddresses) ?? []
+        if !addresses.isEmpty {
+            event.stacktrace = addresses.map {
+                SKStackFrame(instructionAddress: String(format: "0x%016llx", $0), inApp: false)
+            }
+        }
+        if let ctx = legacyContext {
+            event.breadcrumbs = ctx.breadcrumbs
+            event.tags = ctx.tags.isEmpty ? nil : ctx.tags
+            event.extra = ctx.extra.isEmpty ? nil : ctx.extra
+            event.user = ctx.user
+            event.environment = ctx.environment
+            event.release = ctx.release
+        }
+        if event.environment == nil { event.environment = configuration?.environment }
+        if event.release == nil { event.release = configuration?.release }
+        var extra = event.extra ?? [:]
+        extra["crash_engine"] = SKCrashReporting.legacyEngineTag
+        event.extra = extra
+        // Through the host's `beforeSend`: the breadcrumbs, scope and user
+        // above come from disk. Not sampled. A nil drops the report; the
+        // session close below still counts the crash.
+        let finalEvent = applyBeforeSendHook(event)
+        if let finalEvent { sendEvent(finalEvent) }
 
-        // Session-crashed close for the signal path. The NSException hook
-        // marks the session crashed AT crash time; the signal handler cannot
-        // (async-signal-safe only), so before this fix abort/segv crashes
-        // never counted against crash-free sessions. The session id / start
-        // were persisted proactively during the crashed run — send its
-        // "crashed" close now, mirroring sendSessionEvent's payload.
-        if let sessionId = recoveredSessionId {
+        if let ctx = legacyContext, let sessionId = ctx.sessionId {
             sendRecoveredCrashedSession(
                 sessionId: sessionId,
-                startedAt: recoveredSessionStartedAt,
-                errorsCount: recoveredErrorCount,
+                startedAt: ctx.sessionStartedAt,
+                errorsCount: ctx.sessionErrorCount ?? 0,
                 crashedAt: crashedAt,
                 environment: event.environment,
                 release: event.release
             )
         }
-        return true
+        return finalEvent != nil || recovered
     }
 
-    /// Parse the binary backtrace file written by the signal handler.
-    /// Layout: Int32 signal | Int32 frameCount | frameCount * UInt addresses
-    /// Resolves each address with `dladdr()` for symbol name, image path,
-    /// and symbol offset. Sends raw addresses alongside for server-side symbolication.
-    private func readBacktraceFile(_ data: Data) -> [SKStackFrame] {
+    /// The former handler's `backtrace-bin`: Int32 signal, Int32 frame count,
+    /// then that many native-width return addresses.
+    internal static func legacyBacktraceAddresses(_ data: Data) -> [UInt64] {
         let int32Size = MemoryLayout<Int32>.size
-        let uintSize = MemoryLayout<UInt>.size
-
-        // Skip signal number (first Int32) — already captured from marker file
+        let wordSize = MemoryLayout<UInt>.size
         guard data.count >= int32Size * 2 else { return [] }
-
-        let frameCount: Int32 = data.withUnsafeBytes { buf in
-            buf.load(fromByteOffset: int32Size, as: Int32.self)
+        let count = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: int32Size, as: Int32.self) })
+        guard count > 0, count <= 512, data.count >= int32Size * 2 + count * wordSize else { return [] }
+        return (0..<count).map { i in
+            UInt64(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: int32Size * 2 + i * wordSize, as: UInt.self) })
         }
-
-        let expectedSize = int32Size * 2 + Int(frameCount) * uintSize
-        guard frameCount > 0, data.count >= expectedSize else { return [] }
-
-        let appExecutable = Bundle.main.infoDictionary?["CFBundleExecutable"] as? String
-        var frames: [SKStackFrame] = []
-
-        for i in 0..<Int(frameCount) {
-            let offset = int32Size * 2 + i * uintSize
-            let addr: UInt = data.withUnsafeBytes { buf in
-                buf.load(fromByteOffset: offset, as: UInt.self)
-            }
-            frames.append(symbolicate(address: addr, appExecutable: appExecutable))
-        }
-
-        return frames
     }
 
     /// Path of the running app bundle, resolved once. Everything dyld loaded
     /// from under it is the app; everything else is the system or the OS's
     /// shared cache. Resolved lazily rather than at init because this is only
-    /// ever needed while BUILDING a report — never inside a signal handler,
+    /// ever needed while BUILDING a report — never inside a crash handler,
     /// where a Foundation call would be unsafe.
     private static let appBundlePath: String = Bundle.main.bundlePath
 
     /// Resolve a single instruction address into a structured frame via
     /// `dladdr()` — symbol name, image name, in-app heuristic. The raw
     /// address is always carried in `instructionAddress` for server-side
-    /// symbolication. Shared by the signal-backtrace recovery path and the
-    /// ANR main-thread stack walker.
+    /// symbolication. Used by the ANR main-thread stack walker, on addresses
+    /// of THIS process (a crash report's frames come from KSCrash instead).
     private func symbolicate(address: UInt, appExecutable: String?) -> SKStackFrame {
         var info = Dl_info()
         let resolved = dladdr(UnsafeRawPointer(bitPattern: address), &info) != 0
@@ -1429,8 +1678,8 @@ public final class SKCrashReporting {
         )
     }
 
-    /// The ONE in-app rule, shared by `symbolicate(address:)` (signal / ANR
-    /// frames) and `parseCallStackSymbols` (NSException / captured-error
+    /// The ONE in-app rule for live frames, shared by `symbolicate(address:)`
+    /// (ANR frames) and `parseCallStackSymbols` (NSException / captured-error
     /// frames). Two rules used to exist; the symbol-line parser compared the
     /// image name against the main executable only, so an Xcode 16 debug
     /// build (whose code lives in `<App>.debug.dylib`) and every embedded
@@ -1468,161 +1717,6 @@ public final class SKCrashReporting {
         guard dladdr(UnsafeRawPointer(bitPattern: address), &info) != 0,
               let fname = info.dli_fname else { return nil }
         return String(cString: fname)
-    }
-
-    internal func writeCrashToDisk(_ event: SKErrorEvent) {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(event) else { return }
-        try? FileManager.default.createDirectory(
-            at: SKCrashReporting.crashDirectory,
-            withIntermediateDirectories: true
-        )
-        try? data.write(to: SKCrashReporting.pendingCrashURL, options: .atomic)
-    }
-
-    // MARK: - Crash Handlers
-
-    private func installUncaughtExceptionHandler() {
-        // Capture the incumbent BEFORE overwriting the slot, so a host that
-        // already runs Sentry/Crashlytics keeps reporting NSExceptions. See
-        // the "Handler chaining state" block above for why install-once is
-        // load-bearing: capturing our own handler as "previous" recurses.
-        SKCrashReporting.previousUncaughtExceptionHandler =
-            NSGetUncaughtExceptionHandler()
-
-        NSSetUncaughtExceptionHandler { exception in
-            let reporting = SKCrashReporting.shared
-            var event = SKErrorEvent(level: .fatal)
-            event.exceptionType = exception.name.rawValue
-            event.exceptionValue = exception.reason
-            event.mechanism = "nsexception"
-            event.stacktrace = reporting.parseCallStackSymbols(exception.callStackSymbols)
-            // Exceptions can originate on this queue (including flush callbacks).
-            // Never sync back onto it or wait for an interrupted breadcrumb writer.
-            event.breadcrumbs = reporting.breadcrumbs.snapshotIfAvailable()
-            let scopeSnapshot = reporting.scope.snapshotIfAvailable()
-            event.tags = scopeSnapshot?.tags
-            event.user = scopeSnapshot?.effectiveUser
-            event.environment = reporting.configuration?.environment
-            event.release = reporting.configuration?.release
-            reporting.applyDeviceContext(to: &event)
-            reporting.writeCrashToDisk(event)
-            // Mark session as crashed
-            reporting.sendSessionEvent(status: "crashed")
-
-            // Chain LAST — our own record is safely on disk first, and the
-            // incumbent handler may not return (Crashlytics et al. commonly
-            // re-raise or abort from here).
-            SKCrashReporting.previousUncaughtExceptionHandler?(exception)
-        }
-    }
-
-    private func installSignalHandlers() {
-        // Persist initial context so there is something on disk for signal recovery
-        queue.async { [weak self] in self?.persistContextToDisk() }
-
-        // Force the lazy `static let` allocation now, on a normal thread, so
-        // the signal handler's read of it never has to run `swift_once`'s
-        // slow path (see the declaration comment).
-        _ = SKCrashReporting.previousSignalHandlers
-
-        for sig in SKCrashReporting.handledSignals {
-            let previous = signal(sig) { signum in
-                // ASYNC-SIGNAL-SAFE: only POSIX write(), open(), close(), backtrace().
-                // No Swift objects, no ObjC, no malloc.
-                let path = SKCrashReporting.signalMarkerPathCString
-                guard !path.isEmpty else {
-                    // Nothing of ours to write, but the incumbent handler
-                    // still deserves its turn before we fall through to the
-                    // default disposition.
-                    SKCrashReporting.chainPreviousSignalHandler(signum)
-                    signal(signum, SIG_DFL)
-                    raise(signum)
-                    return
-                }
-
-                // Convert signal number to ASCII digits (no String allocation)
-                var numBuf: [UInt8] = Array(repeating: 0, count: 12)
-                var n = signum < 0 ? -Int(signum) : Int(signum)
-                var idx = numBuf.count - 1
-                if n == 0 {
-                    numBuf[idx] = 0x30 // '0'
-                    idx -= 1
-                } else {
-                    while n > 0 && idx >= 0 {
-                        numBuf[idx] = UInt8(0x30 + (n % 10))
-                        n /= 10
-                        idx -= 1
-                    }
-                }
-                if signum < 0 && idx >= 0 {
-                    numBuf[idx] = 0x2D // '-'
-                    idx -= 1
-                }
-                let start = idx + 1
-                let length = numBuf.count - start
-
-                // Open, write signal number, close — all POSIX async-signal-safe
-                path.withUnsafeBufferPointer { buf in
-                    let fd = open(buf.baseAddress!, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-                    if fd >= 0 {
-                        numBuf.withUnsafeMutableBufferPointer { numPtr in
-                            _ = write(fd, numPtr.baseAddress! + start, length)
-                        }
-                        close(fd)
-                    }
-                }
-
-                // Capture stack trace via backtrace() — async-signal-safe on macOS/iOS.
-                // Write raw addresses as binary (signal number as Int32 + frame count
-                // as Int32 + N UInt pointers).
-                let btPath = SKCrashReporting.backtracePathCString
-                if !btPath.isEmpty {
-                    var callstack = [UnsafeMutableRawPointer?](repeating: nil, count: 128)
-                    let frameCount = backtrace(&callstack, 128)
-
-                    btPath.withUnsafeBufferPointer { buf in
-                        let fd = open(buf.baseAddress!, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-                        if fd >= 0 {
-                            var sigCopy = signum
-                            withUnsafePointer(to: &sigCopy) { ptr in
-                                _ = write(fd, ptr, MemoryLayout<Int32>.size)
-                            }
-                            var count = frameCount
-                            withUnsafePointer(to: &count) { ptr in
-                                _ = write(fd, ptr, MemoryLayout<Int32>.size)
-                            }
-                            for i in 0..<Int(frameCount) {
-                                var addr = UInt(bitPattern: callstack[i])
-                                withUnsafePointer(to: &addr) { ptr in
-                                    _ = write(fd, ptr, MemoryLayout<UInt>.size)
-                                }
-                            }
-                            close(fd)
-                        }
-                    }
-                }
-
-                // Hand off to whoever owned this signal before us (Sentry,
-                // Crashlytics, a host's own handler) so they still record the
-                // crash. Deliberately after our writes: it may never return.
-                SKCrashReporting.chainPreviousSignalHandler(signum)
-
-                // Re-raise to allow OS crash reporter to run
-                signal(signum, SIG_DFL)
-                raise(signum)
-            }
-
-            // `signal()` returns the disposition we just displaced. Store only
-            // real, callable addresses — SIG_DFL / SIG_IGN / SIG_ERR are
-            // sentinels, and "default" / "ignore" are exactly what the
-            // `signal(signum, SIG_DFL); raise(signum)` tail already produces.
-            if SKCrashReporting.isCallableSignalHandler(previous),
-               sig >= 0, Int(sig) < SKCrashReporting.signalSlotCount {
-                SKCrashReporting.previousSignalHandlers[Int(sig)] = previous
-            }
-        }
     }
 
     // MARK: - ANR Watchdog
@@ -1856,7 +1950,7 @@ public final class SKCrashReporting {
     }
 
     private func sendSessionEvent(status: String) {
-        guard let config = configuration else { return }
+        guard let config = configuration, !isStopped else { return }
         // Source session_id (and start time) from the canonical Session
         // primitive so the data payload agrees with the envelope-level
         // ContextSnapshot.session_id. No more divergent IDs.
@@ -1878,7 +1972,7 @@ public final class SKCrashReporting {
     }
 
     /// Session close for a signal-terminated PREVIOUS run, sent on next-launch
-    /// recovery (see `flushSignalMarker`). Mirrors `sendSessionEvent(status:)`'s
+    /// recovery (see `recoverCrashReport`). Mirrors `sendSessionEvent(status:)`'s
     /// payload key-for-key, but sources session id / start / error count from
     /// the persisted context of the run that crashed — the current
     /// `Session.shared` snapshot belongs to the NEW launch. Like the
@@ -1893,7 +1987,7 @@ public final class SKCrashReporting {
         environment: String?,
         release: String?
     ) {
-        guard let config = configuration else { return }
+        guard let config = configuration, !isStopped else { return }
         let duration = startedAt.map { max(0, crashedAt.timeIntervalSince($0)) } ?? 0
         let body: [String: Any] = [
             "sessionId": sessionId,
@@ -1913,17 +2007,21 @@ public final class SKCrashReporting {
 
     private func registerLifecycleObservers() {
         let nc = NotificationCenter.default
+        // Replace, never stack: a repeated `start(...)` (an RN reload) used to
+        // add another set, and every background then ended the session twice.
+        for token in lifecycleObserverTokens { nc.removeObserver(token) }
+        lifecycleObserverTokens = []
         #if canImport(UIKit)
-        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+        lifecycleObserverTokens.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
             self?.addBreadcrumb(SKBreadcrumb(category: "app.lifecycle", message: "didBecomeActive", level: .info))
-        }
-        nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
+        })
+        lifecycleObserverTokens.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
             self?.addBreadcrumb(SKBreadcrumb(category: "app.lifecycle", message: "willResignActive", level: .info))
-        }
-        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+        })
+        lifecycleObserverTokens.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
             self?.addBreadcrumb(SKBreadcrumb(category: "app.lifecycle", message: "didEnterBackground", level: .info))
             self?.endSession()
-        }
+        })
         #endif
     }
 
@@ -2057,12 +2155,18 @@ public final class SKCrashReporting {
         buildEvent(level: level)
     }
 
-    internal var _pendingCrashURL: URL { SKCrashReporting.pendingCrashURL }
+    /// Test seam — where the former handler left its NSException report.
+    internal var _legacyPendingCrashURL: URL { SKCrashReporting.legacyPendingCrashURL }
+    internal var _legacySignalMarkerURL: URL { SKCrashReporting.legacySignalMarkerURL }
+    internal var _legacyBacktraceURL: URL { SKCrashReporting.legacyBacktraceURL }
+
+    /// Test seam — KSCrash's install directory.
+    internal static var _kscrashDirectoryForTesting: URL { kscrashDirectory }
 
     /// Test seam — the process's ANR watchdog, if one was started.
     internal var _anrWatchdogForTesting: ANRWatchdog? { anrWatchdog }
 
-    /// Test seam — the on-disk crash-context snapshot the signal path
+    /// Test seam — the on-disk crash-context snapshot crash recovery
     /// recovers from. Used to assert the subject is baked in AHEAD of the
     /// crash, which is the whole reason the handler needs no Identity call.
     internal var _persistedContextURL: URL { SKCrashReporting.persistedContextURL }

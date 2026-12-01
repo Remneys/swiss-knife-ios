@@ -5,21 +5,21 @@ in-app purchases over StoreKit 2, analytics, crash reporting, performance and
 push notifications, with no third-party dependencies.
 
 This repository is generated from the SDK's sources for each release and holds
-exactly the Swift package. Changes made here are overwritten by the next
-release. React Native apps do not need it: `@app-swiss-knife/react-native-sdk`
-on npm carries the same sources.
+exactly the Swift package and its two podspecs. Changes
+made here are overwritten by the next release. React Native apps do not need
+it: `@app-swiss-knife/react-native-sdk` on npm carries the same sources.
 
 ## Install with Swift Package Manager
 
 In Xcode: File > Add Package Dependencies, enter
 `https://github.com/Remneys/swiss-knife-ios` and choose "Up to Next Major Version" from
-`0.6.0`. Add the `SwissKnifeiOS` library to your app target.
+`0.7.0`. Add the `SwissKnifeiOS` library to your app target.
 
 In a `Package.swift`:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/Remneys/swiss-knife-ios", from: "0.6.0"),
+  .package(url: "https://github.com/Remneys/swiss-knife-ios", from: "0.7.0"),
 ],
 targets: [
   .target(
@@ -30,7 +30,25 @@ targets: [
 ```
 
 Requires iOS 15 or newer and Swift 5.9 (Xcode 15) or newer. Releases are tagged
-with their version (`0.6.0`, no "v").
+with their version (`0.7.0`, no "v").
+
+## Install with CocoaPods
+
+The repository carries both podspecs at each release tag. In your `Podfile`:
+
+```ruby
+platform :ios, "15.0"
+use_frameworks!
+
+target "YourApp" do
+  pod "SwissKnifeiOS", :git => "https://github.com/Remneys/swiss-knife-ios.git", :tag => "0.7.0"
+end
+
+# Only for a Notification Service Extension (see Rich push notifications):
+target "YourNotificationService" do
+  pod "SwissKnifeNotificationService", :git => "https://github.com/Remneys/swiss-knife-ios.git", :tag => "0.7.0"
+end
+```
 
 ## Configure and sell
 

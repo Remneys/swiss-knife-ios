@@ -49,6 +49,7 @@ public final class OfferingsService {
 
     private var serverURL: String?
     private var apiKey: String?
+    private var legacyMetadata = false
 
     // MARK: Cache
 
@@ -69,8 +70,9 @@ public final class OfferingsService {
 
     // MARK: Configure
 
-    internal func configure(serverURL: String?, apiKey: String) {
+    internal func configure(serverURL: String?, apiKey: String, legacyMetadata: Bool = false) {
         queue.sync {
+            self.legacyMetadata = legacyMetadata
             self.serverURL = (serverURL?.isEmpty == true) ? nil : serverURL
             self.apiKey = apiKey
         }
@@ -82,6 +84,7 @@ public final class OfferingsService {
         queue.sync {
             serverURL = nil
             apiKey = nil
+            legacyMetadata = false
             cachedOfferings = nil
             cachedAt = nil
             inflightFetch = nil
@@ -133,6 +136,24 @@ public final class OfferingsService {
         return try await task.value
     }
 
+    /// The offerings last fetched, however old, without touching the network,
+    /// or nil when none were fetched in this process (or `invalidate()` ran).
+    /// A purchase uses it to find the package the app is buying: the app
+    /// picked that package from offerings it fetched, so going back to the
+    /// backend first would only hold the store sheet behind a server call.
+    /// When the cache is past its TTL, a refresh is started in the background
+    /// (its failure is ignored; `current()` reports errors).
+    public func cachedEvenIfExpired() -> Offerings? {
+        let (offerings, expired): (Offerings?, Bool) = queue.sync {
+            guard let offerings = cachedOfferings, let at = cachedAt else { return (nil, false) }
+            return (offerings, now().timeIntervalSince(at) > Self.cacheTTL)
+        }
+        if offerings != nil, expired {
+            Task { [weak self] in _ = try? await self?.current() }
+        }
+        return offerings
+    }
+
     /// Drop the cached offerings; next `current()` will refetch.
     public func invalidate() {
         queue.sync {
@@ -144,7 +165,7 @@ public final class OfferingsService {
     // MARK: Internals
 
     private func performFetch() async throws -> Offerings {
-        let (urlOpt, apiKeyOpt) = queue.sync { (self.serverURL, self.apiKey) }
+        let (urlOpt, apiKeyOpt, legacyMetadata) = queue.sync { (self.serverURL, self.apiKey, self.legacyMetadata) }
         guard let apiKey = apiKeyOpt, !apiKey.isEmpty else {
             throw PurchasesError.notConfigured
         }
@@ -199,10 +220,7 @@ public final class OfferingsService {
             let description = (rawOffering["server_description"] as? String) ?? identifier
             var metadata: [String: String] = [:]
             if let m = rawOffering["metadata"] as? [String: Any] {
-                for (k, v) in m {
-                    if let s = v as? String { metadata[k] = s }
-                    else { metadata[k] = String(describing: v) }
-                }
+                for (k, v) in m { metadata[k] = Self.metadataString(v, legacy: legacyMetadata) }
             }
             var packages: [Package] = []
             for rawPkg in (rawOffering["packages"] as? [[String: Any]]) ?? [] {
@@ -247,6 +265,39 @@ public final class OfferingsService {
             cachedAt = now()
         }
         return offerings
+    }
+
+    /// One backend metadata value as `Offering.metadata` holds it: a string
+    /// as is, anything else as its JSON text (`["a","b"]`, `{"k":1}`,
+    /// `true`, `null`), which `Offering.decodeMetadata(_:forKey:)` reads back.
+    ///
+    /// Arrays and objects used to go through `String(describing:)`, which
+    /// gave Foundation's debug text (`(\n    a,\n    b\n)`) that nothing
+    /// could parse, and a boolean became "1" / "0". A number keeps the text
+    /// it always had (`12`, `9.99`), which is already its JSON.
+    ///
+    /// `legacy` (`PurchasesConfiguration.legacyOfferingMetadata`) gives the
+    /// text SDK 0.7.0 and older produced for a non-string value, byte for
+    /// byte: `String(describing:)`.
+    internal static func metadataString(_ value: Any, legacy: Bool = false) -> String {
+        if let string = value as? String { return string }
+        if legacy { return String(describing: value) }
+        if value is NSNull { return "null" }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "true" : "false"
+            }
+            return number.stringValue
+        }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(
+               withJSONObject: value,
+               options: [.sortedKeys, .withoutEscapingSlashes]
+           ),
+           let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return String(describing: value)
     }
 
     private func parsePackageType(_ raw: String?) -> PackageType {

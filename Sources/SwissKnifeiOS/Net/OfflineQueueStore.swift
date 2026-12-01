@@ -244,6 +244,40 @@ internal final class OfflineQueueStore<T: Codable & Identifiable> where T.ID == 
         }
     }
 
+    /// Remove every item matching `shouldRemove`, from the live queue and
+    /// from the dead-letter file, in one critical section (an append racing
+    /// it lands before or after, never lost). Returns how many left the
+    /// live queue.
+    @discardableResult
+    func removeAll(where shouldRemove: (T) -> Bool) throws -> Int {
+        try queue.sync {
+            if inMemory {
+                let before = memoryItems.count
+                memoryItems.removeAll(where: shouldRemove)
+                memoryDeadLetter.removeAll(where: shouldRemove)
+                return before - memoryItems.count
+            }
+            let items = try readAllLocked()
+            let remaining = items.filter { !shouldRemove($0) }
+            if remaining.count != items.count {
+                try writeAllLocked(remaining)
+            }
+            if FileManager.default.fileExists(atPath: deadLetterURL.path) {
+                let dead = (try? parseJSONLTolerant(Data(contentsOf: deadLetterURL)).0) ?? []
+                let keptDead = dead.filter { !shouldRemove($0) }
+                if keptDead.count != dead.count {
+                    var data = Data()
+                    for item in keptDead {
+                        data.append(try encoder.encode(item))
+                        data.append(0x0A)
+                    }
+                    try data.write(to: deadLetterURL, options: .atomic)
+                }
+            }
+            return items.count - remaining.count
+        }
+    }
+
     /// Number of items currently persisted. O(1) after the first access:
     /// it reads the cached count, which every mutation keeps current.
     func count() throws -> Int {

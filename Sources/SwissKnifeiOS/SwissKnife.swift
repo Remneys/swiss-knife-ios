@@ -17,10 +17,42 @@ import os.log
 /// Swiss Knife — clean Swift subscriptions SDK for native iOS apps.
 public final class SwissKnife: NSObject {
 
-    /// Result of a successful purchase.
+    /// Result of a purchase Apple completed.
+    ///
+    /// When the backend could not record the purchase yet (unreachable, an
+    /// error answer, or `NetworkAccess` closed), the purchase still returns:
+    /// Apple has charged and StoreKit verified `transaction`.
+    /// `serverSyncPending` is then `true`, `customerInfo` is the last state the
+    /// SDK read from the backend (without this purchase), and the SDK keeps
+    /// the transaction and posts it again until the backend records it (see
+    /// `retryPendingPurchaseSync()`); `customerInfoStream` and
+    /// `transactionEvents` report it then. Grant access from `transaction`
+    /// meanwhile. With `PurchasesConfiguration.failPurchaseWhenServerSyncFails`
+    /// the purchase throws instead, as before.
     public struct PurchaseResult {
+        /// The verified StoreKit transaction.
         public let transaction: StoreTransaction?
+        /// The entitlements after the purchase, as the backend reports them;
+        /// while `serverSyncPending`, the last ones read before it.
         public let customerInfo: CustomerInfo
+        /// The backend has not recorded this purchase yet. The SDK keeps the
+        /// transaction unfinished and retries; nothing is lost or counted
+        /// twice.
+        public let serverSyncPending: Bool
+        /// Why the backend has not recorded it, while `serverSyncPending`.
+        public let serverSyncError: PurchasesError?
+
+        internal init(
+            transaction: StoreTransaction?,
+            customerInfo: CustomerInfo,
+            serverSyncPending: Bool = false,
+            serverSyncError: PurchasesError? = nil
+        ) {
+            self.transaction = transaction
+            self.customerInfo = customerInfo
+            self.serverSyncPending = serverSyncPending
+            self.serverSyncError = serverSyncError
+        }
     }
 
     internal static let shared = SwissKnife()
@@ -246,7 +278,14 @@ public final class SwissKnife: NSObject {
             userId: resolvedAppUserID
         )
         PurchaseService.shared.configure(serverURL: proxyURL, apiKey: apiKey, settings: purchases)
-        OfferingsService.shared.configure(serverURL: proxyURL, apiKey: apiKey)
+        OfferingsService.shared.configure(
+            serverURL: proxyURL,
+            apiKey: apiKey,
+            legacyMetadata: purchases.legacyOfferingMetadata
+        )
+        // A cached CustomerInfo older than five minutes is re-read when the
+        // app returns to the foreground (`EntitlementsService.foregroundRefreshAge`).
+        EntitlementsService.shared.observeForeground()
 
         // `storeKitVersion` is preserved on the public API for source
         // compatibility but is a no-op now — we always use StoreKit 2
@@ -527,13 +566,34 @@ public final class SwissKnife: NSObject {
         if let cached = EntitlementsService.shared.current() {
             return cached
         }
-        // Cache miss or expired → refresh from backend.
-        return try await EntitlementsService.shared.refresh()
+        // Cache miss, expired, or marked stale by
+        // `invalidateCustomerInfoCache()` → refresh from backend, still
+        // answering the cache inside the grace window if that read fails.
+        return try await EntitlementsService.shared.refreshOrCachedWithinGrace()
+    }
+
+    /// Make the next `getCustomerInfo()` read the backend instead of the 24h
+    /// cache, after something changed on the server that the device cannot
+    /// see (a promo code, a grant). The cached `CustomerInfo` stays the answer
+    /// if that read fails. The read reaches every `customerInfoStream`
+    /// subscriber. RevenueCat's `invalidateCustomerInfoCache()`.
+    public static func invalidateCustomerInfoCache() {
+        EntitlementsService.shared.markStale()
     }
 
     public static func getOfferings() async throws -> Offerings {
         guard isConfigured else { throw PurchasesError.notConfigured }
         return try await OfferingsService.shared.current()
+    }
+
+    /// The offerings `getOfferings()` last fetched in this process, however
+    /// old, without waiting on the network; nil when none were fetched (or
+    /// the SDK is not configured). For finding the package being bought
+    /// without holding the store sheet behind a server call. An expired cache
+    /// is refreshed in the background. See `OfferingsService.cachedEvenIfExpired()`.
+    public static func cachedOfferings() -> Offerings? {
+        guard isConfigured else { return nil }
+        return OfferingsService.shared.cachedEvenIfExpired()
     }
 
     // MARK: Purchasing (typed, async)
@@ -583,6 +643,35 @@ public final class SwissKnife: NSObject {
             return try await PurchaseService.shared.restorePurchases()
         }
         throw PurchasesError.unknown(message: "Restore via StoreKit 2 requires iOS 15+ / macOS 12+")
+    }
+
+    /// Whether a purchase the signed-in user made is still waiting for the
+    /// backend to record it (a `PurchaseResult` with `serverSyncPending`, or a
+    /// renewal or other update that could not be posted), in this run of the
+    /// app. A purchase is retried only for the user who made it: after a
+    /// `logIn` / `logOut` to someone else it waits for them and is not
+    /// counted here.
+    public static var hasPendingPurchaseSync: Bool {
+        PurchaseService.shared.hasPendingServerSync
+    }
+
+    /// Post the transactions StoreKit still holds unfinished to the backend
+    /// now, and finish each one it records. The SDK already retries by itself
+    /// (on a timer after a failure, when the app returns to the foreground,
+    /// when the network or `NetworkAccess` comes back, and at the next
+    /// launch); call this for a "retry now" button. Never shows UI.
+    ///
+    /// Never posts a purchase for an account that did not make it: one this
+    /// run saw fail is posted for its buyer, only while they are signed in;
+    /// one an earlier run left is skipped when its `appAccountToken` belongs
+    /// to another user, and otherwise posted as the silent sync posts (the
+    /// backend never moves one another user holds).
+    ///
+    /// - Returns: `true` when nothing is left pending.
+    @discardableResult
+    public static func retryPendingPurchaseSync() async -> Bool {
+        guard isConfigured else { return !PurchaseService.shared.hasPendingServerSync }
+        return await PurchaseService.shared.retryPendingServerSync(onlyPending: false)
     }
 
     /// Silently sync the device's current entitlements: posts the ones the
@@ -748,12 +837,12 @@ public final class SwissKnife: NSObject {
     // Attributes are a CORE concern (they describe the person, not the
     // purchase), so these gate on `isCoreConfigured` — an analytics-only app
     // can call `setEmail(...)` and have it land with the right ids.
-    private static func currentAnonymousIdForAttributes() -> String? {
+    internal static func currentAnonymousIdForAttributes() -> String? {
         guard isCoreConfigured else { return nil }
         return shared.stateQueue.sync { shared.currentAppUserID }
     }
 
-    private static func currentExternalUserIdForAttributes() -> String? {
+    internal static func currentExternalUserIdForAttributes() -> String? {
         guard isCoreConfigured else { return nil }
         return shared.stateQueue.sync {
             shared.currentIsAnonymous ? nil : shared.currentAppUserID

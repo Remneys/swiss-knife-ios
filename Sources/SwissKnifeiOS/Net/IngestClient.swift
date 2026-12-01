@@ -801,6 +801,13 @@ internal final class IngestClient: @unchecked Sendable {
         if backoffGate.remaining > 0 {
             return IngestResult(queued: 0, errors: [])
         }
+        // The host closed `SwissKnife.NetworkAccess` for telemetry: the items
+        // stay on disk, and reopening the gate schedules the drain. Not a
+        // failure, so nothing arms the backoff window.
+        if let request = http.networkRequest(method: "POST", path: path),
+           !NetworkGate.allows(request) {
+            return IngestResult(queued: 0, errors: [])
+        }
         var aggregateQueued = 0
         var aggregateErrors: [IngestErrorEntry] = []
         // The batch size this drain returns to once a search is over. Only a
@@ -1289,6 +1296,9 @@ internal final class IngestClient: @unchecked Sendable {
     private static func isRetryable(_ error: Error) -> Bool {
         if error is UndecodableIngestResponse { return true }
         guard let purchases = error as? PurchasesError else { return false }
+        // The host's gate closed mid-drain. The backend said nothing, so no
+        // window is armed; reopening the gate schedules the next drain.
+        if purchases.isBlockedByHostNetworkAccess { return false }
         switch purchases {
         case .backendUnavailable, .networkError:
             return true
@@ -1450,6 +1460,30 @@ internal final class IngestClient: @unchecked Sendable {
     /// read the queue. Now it books a follow-up pass instead.
     func scheduleImmediateFlush() {
         flushCoordinated()
+    }
+
+    // MARK: - Discard
+
+    /// Remove every queued item of `types`, from the live queue and the
+    /// dead-letter file, and return how many left the live queue. For an
+    /// opt-out that must take effect now: nothing removed here is sent.
+    ///
+    /// A batch already on the wire when this runs cannot be recalled; once
+    /// it is answered the drain only removes ids that are gone already.
+    @discardableResult
+    func discard(types: Set<IngestItemType>) -> Int {
+        guard !types.isEmpty else { return 0 }
+        do {
+            return try queue.removeAll { types.contains($0.type) }
+        } catch {
+            os_log(
+                "IngestClient.discard failed: %{public}@",
+                log: log,
+                type: .error,
+                String(describing: error)
+            )
+            return 0
+        }
     }
 
     // MARK: - Reachability / Lifecycle wiring

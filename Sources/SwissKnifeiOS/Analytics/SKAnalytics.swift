@@ -194,6 +194,16 @@ public final class SKAnalytics {
 
     private var serverURL: String { configuration?.serverURL ?? "" }
 
+    /// The host's last `setOptOut(_:)`, if any. Overrides
+    /// `SKAnalyticsConfiguration.optOut`, and holds before `initialize` too
+    /// (when there is no configuration to carry it). Read on `queue`.
+    private var optOutSetByHost: Bool?
+
+    /// Whether events are dropped. Must run on `queue`.
+    private var isOptedOut: Bool {
+        optOutSetByHost ?? configuration?.optOut ?? false
+    }
+
     private init() {}
 
     // MARK: Initialize
@@ -224,7 +234,7 @@ public final class SKAnalytics {
         // when the queue gets to it.
         let calledAt = Date().timeIntervalSince1970
         queue.async { [self] in
-            guard configuration?.optOut != true else { return }
+            guard !isOptedOut else { return }
 
             // Merge super properties under event properties (event props override)
             var mergedProps = superProperties
@@ -266,7 +276,7 @@ public final class SKAnalytics {
     /// on it — defense in depth against future call sites bypassing the
     /// public entry. Must run on `queue`.
     private func ingestEnqueueLocked(payload: [String: Any]) {
-        guard configuration?.optOut != true else { return }
+        guard !isOptedOut else { return }
         ingest.enqueue(type: .analytics, jsonObject: payload)
     }
 
@@ -292,7 +302,7 @@ public final class SKAnalytics {
         // `SwissKnife.trackEvent` documents. Only the state read goes through
         // `queue` (so it sees every earlier call); the enqueue runs here.
         let client: IngestClient? = queue.sync {
-            configuration?.optOut == true ? nil : ingest
+            isOptedOut ? nil : ingest
         }
         // Pre-built events from the RN bridge already carry their own
         // event_id, device_id, super-property merges, etc. We pass them
@@ -478,8 +488,23 @@ public final class SKAnalytics {
 
     // MARK: Opt out
 
+    /// Stop (`true`) or resume (`false`) tracking. Every `track` called
+    /// after this returns is dropped, before or after `initialize`, until
+    /// `setOptOut(false)`; it overrides `SKAnalyticsConfiguration.optOut`.
+    /// Events already queued stay queued: drop them with
+    /// `SwissKnife.discardQueuedTelemetry([.analytics])`.
     public func setOptOut(_ optOut: Bool) {
-        queue.async { [self] in configuration?.optOut = optOut }
+        queue.async { [self] in
+            optOutSetByHost = optOut
+            configuration?.optOut = optOut
+        }
+    }
+
+    /// The ingest queue, once every call made before this one has reached
+    /// it (`queue` is serial). For `SwissKnife.discardQueuedTelemetry`, so an
+    /// event tracked just before the discard is discarded too.
+    internal func settledIngest() -> IngestClient {
+        queue.sync { ingest }
     }
 
     // MARK: Private
@@ -523,6 +548,7 @@ public final class SKAnalytics {
     internal func _resetConfigurationForTesting() {
         queue.sync {
             self.configuration = nil
+            self.optOutSetByHost = nil
         }
     }
 

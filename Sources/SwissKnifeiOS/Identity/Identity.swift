@@ -283,7 +283,7 @@ public extension SwissKnife {
             if let cached = EntitlementsService.shared.current() {
                 return LogInResult(customerInfo: cached, created: created, superseded: true)
             }
-            let info = try await EntitlementsService.shared.refresh()
+            let info = try await EntitlementsService.shared.refreshOrCachedWithinGrace()
             return LogInResult(customerInfo: info, created: created, superseded: true)
         }
 
