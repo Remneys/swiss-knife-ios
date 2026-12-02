@@ -6,7 +6,7 @@
 # SDK's version sync, never by hand. The same sources are the Swift package's.
 Pod::Spec.new do |s|
   s.name         = "SwissKnifeiOS"
-  s.version      = "0.7.0"
+  s.version      = "0.8.0"
   s.summary      = "Swiss Knife — clean Swift subscriptions SDK for native iOS, direct over StoreKit 2."
   s.homepage     = "https://github.com/Remneys/swiss-knife-ios"
   s.license      = { :type => "MIT", :file => "LICENSE" }
