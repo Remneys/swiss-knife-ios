@@ -1,5 +1,5 @@
 // swift-tools-version:5.9
-// SwissKnifeiOS 0.8.0. Generated from the Swiss-Knife SDK sources: this
+// SwissKnifeiOS 0.8.1. Generated from the Swiss-Knife SDK sources: this
 // repository is a mirror, and every release replaces its contents.
 import PackageDescription
 

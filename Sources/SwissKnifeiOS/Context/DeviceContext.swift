@@ -99,7 +99,7 @@ internal enum DeviceContextProvider {
     /// Round A baseline. The build pipeline (`swiss-build`) will eventually
     /// inject this via `-D` flag, but for now keep it in source so we don't
     /// have to thread build settings through the SPM Package.swift.
-    static let sdkVersionConstant: String = "0.8.0"
+    static let sdkVersionConstant: String = "0.8.1"
 
     private static let cacheLock = DispatchQueue(label: "com.swissknife.context.device")
     private static var cached: DeviceContext?
