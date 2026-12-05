@@ -48,6 +48,70 @@ internal enum PushPermission {
     }
 }
 
+// MARK: - Account deletion and the Notification Service Extension
+
+public extension SwissKnife.Notifications {
+
+    /// The App Group shared with your Notification Service Extension, for an
+    /// extension that reports `received` (its `trackingConfiguration`). While
+    /// an account deletion holds this device in quiet mode (spec §12.4:
+    /// nothing leaves it but the deletion request), the SDK keeps a flag in
+    /// that group's `UserDefaults`, and the extension (given the same group in
+    /// `TrackingConfiguration(appGroupIdentifier:)`) sends no `received`
+    /// report while it is set. Both targets need the App Groups capability
+    /// with that group. Set it before `configure` (later works too: the flag
+    /// is written from the state as it is then; the React Native bridge sets
+    /// it from its configure option). nil (default): no flag is written, and
+    /// an extension that tracks `received` keeps doing so during a deletion.
+    /// Changing it clears the flag in the group set before.
+    static var appGroupIdentifier: String? {
+        get { DeletionQuietFlag.appGroupIdentifier }
+        set { DeletionQuietFlag.appGroupIdentifier = newValue }
+    }
+}
+
+/// The quiet-mode flag the Notification Service Extension reads (it links
+/// neither this library nor its Keychain item). Written on every change of the
+/// deletion state, in the same step as the marker. The key is shared with
+/// `SKDeletionQuietFlag` in `SwissKnifeNotificationService`.
+internal enum DeletionQuietFlag {
+    static let key = "com.swissknife.deletion.quiet"
+
+    private static let lock = NSLock()
+    private static var _appGroupIdentifier: String?
+
+    static var appGroupIdentifier: String? {
+        get { lock.lock(); defer { lock.unlock() }; return _appGroupIdentifier }
+        set {
+            let group = newValue?.isEmpty == true ? nil : newValue
+            lock.lock()
+            let previous = _appGroupIdentifier
+            _appGroupIdentifier = group
+            lock.unlock()
+            // An extension still reading the old group must not stay silent
+            // for ever.
+            if let previous, previous != group { write(quiet: false, in: previous) }
+            // The state as it is now (a marker may already be there).
+            DeletionStore.shared.mirrorQuietFlag()
+        }
+    }
+
+    /// Set or clear the flag in the shared group (no-op without one).
+    static func write(quiet: Bool) {
+        guard let group = appGroupIdentifier else { return }
+        write(quiet: quiet, in: group)
+    }
+
+    private static func write(quiet: Bool, in group: String) {
+        guard let defaults = UserDefaults(suiteName: group) else { return }
+        if quiet {
+            defaults.set(true, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}
+
 // MARK: - Public API
 
 public extension SwissKnife.Notifications {

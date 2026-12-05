@@ -15,16 +15,17 @@
 // We can't get (2) from the backend because price / title / intro-offer
 // availability depend on the user's storefront, locale, and subscription
 // history — all device-side concerns. We can't get (1) from StoreKit because
-// it doesn't know about our paywall groupings. So both round-trips are
-// load-bearing; we fan them out in parallel.
+// it doesn't know about our paywall groupings. The SDK looks up the backend package IDs
+// in StoreKit and uses backend prices when the storefront is slow.
 //
 // Cache policy
 // ------------
 // In-memory 1h TTL. Offerings don't change often — typically when the
 // dashboard publishes a new paywall — and the SDK consumer calls
 // `getOfferings()` heavily on app foreground / paywall presentation. We
-// refresh on first call after the TTL expires; consumers can force-refresh
-// by calling `invalidate()` first.
+// refresh on the first call after expiry; consumers can force a refresh with
+// `invalidate()`. Catalog prices returned before StoreKit recovers are retried
+// after one minute. A late quote upgrades only the matching paywall.
 //
 // We deliberately do NOT persist offerings to disk: they're cheap to refetch,
 // and a stale on-disk offerings list is more confusing than a one-shot
@@ -41,6 +42,8 @@ public final class OfferingsService {
     public static let shared = OfferingsService()
 
     public static let cacheTTL: TimeInterval = 60 * 60 // 1h
+    private static let storeProductTimeout: UInt64 = 3_000_000_000
+    private static let retryEnrichmentAfter: TimeInterval = 60
 
     private let log = OSLog(subsystem: "com.swissknife", category: "offerings")
     private let queue = DispatchQueue(label: "com.swissknife.offerings")
@@ -55,11 +58,17 @@ public final class OfferingsService {
 
     private var cachedOfferings: Offerings?
     private var cachedAt: Date?
+    private var scope = UUID()
+    private var fetchID = UUID()
+    private var cachedFetchID: UUID?
+    private var storeLookup = StorePriceLookup()
+    private var freshFor: TimeInterval = OfferingsService.cacheTTL
 
     // MARK: Seams
 
     internal var transport: OfferingsTransport = BackendHttpClientOfferingsTransport()
     internal var productResolver: StoreProductResolver = StoreKit2ProductResolver()
+    internal var storeProductTimeoutNanoseconds = OfferingsService.storeProductTimeout
     internal var now: () -> Date = { Date() }
 
     // MARK: Coalescing
@@ -72,8 +81,12 @@ public final class OfferingsService {
 
     internal func configure(serverURL: String?, apiKey: String, legacyMetadata: Bool = false) {
         queue.sync {
+            let url = (serverURL?.isEmpty == true) ? nil : serverURL
+            if self.serverURL != url || self.apiKey != apiKey || self.legacyMetadata != legacyMetadata {
+                clearCache()
+            }
             self.legacyMetadata = legacyMetadata
-            self.serverURL = (serverURL?.isEmpty == true) ? nil : serverURL
+            self.serverURL = url
             self.apiKey = apiKey
         }
     }
@@ -85,11 +98,12 @@ public final class OfferingsService {
             serverURL = nil
             apiKey = nil
             legacyMetadata = false
-            cachedOfferings = nil
-            cachedAt = nil
-            inflightFetch = nil
+            clearCache()
+            storeLookup = StorePriceLookup()
             transport = BackendHttpClientOfferingsTransport()
             productResolver = StoreKit2ProductResolver()
+            storeProductTimeoutNanoseconds = Self.storeProductTimeout
+            freshFor = Self.cacheTTL
             now = { Date() }
         }
     }
@@ -100,6 +114,7 @@ public final class OfferingsService {
         queue.sync {
             cachedOfferings = offerings
             cachedAt = fetchedAt
+            freshFor = Self.cacheTTL
         }
     }
 
@@ -109,31 +124,31 @@ public final class OfferingsService {
     /// fresh; otherwise issues a backend + StoreKit fetch. Coalesces
     /// concurrent callers onto the same fetch task.
     public func current() async throws -> Offerings {
+        try Task.checkCancellation()
         // Fast path: cached and inside TTL → no network at all.
         if let cached = queue.sync(execute: { () -> Offerings? in
             guard let offerings = cachedOfferings, let at = cachedAt else { return nil }
-            if now().timeIntervalSince(at) > Self.cacheTTL { return nil }
+            if now().timeIntervalSince(at) > freshFor { return nil }
             return offerings
         }) {
             return cached
         }
         let task: Task<Offerings, Error> = queue.sync {
             if let existing = inflightFetch { return existing }
+            let id = UUID()
+            fetchID = id
+            let configuration = (serverURL, apiKey, legacyMetadata, scope)
             let newTask = Task { [weak self] () throws -> Offerings in
                 guard let self else { throw PurchasesError.notConfigured }
-                do {
-                    let offerings = try await self.performFetch()
-                    self.queue.async { self.inflightFetch = nil }
-                    return offerings
-                } catch {
-                    self.queue.async { self.inflightFetch = nil }
-                    throw error
+                defer {
+                    self.queue.sync { if self.fetchID == id { self.inflightFetch = nil } }
                 }
+                return try await self.performFetch(id: id, configuration: configuration)
             }
             inflightFetch = newTask
             return newTask
         }
-        return try await task.value
+        return try await awaitSharedOfferings(task)
     }
 
     /// The offerings last fetched, however old, without touching the network,
@@ -146,7 +161,7 @@ public final class OfferingsService {
     public func cachedEvenIfExpired() -> Offerings? {
         let (offerings, expired): (Offerings?, Bool) = queue.sync {
             guard let offerings = cachedOfferings, let at = cachedAt else { return (nil, false) }
-            return (offerings, now().timeIntervalSince(at) > Self.cacheTTL)
+            return (offerings, now().timeIntervalSince(at) > freshFor)
         }
         if offerings != nil, expired {
             Task { [weak self] in _ = try? await self?.current() }
@@ -156,16 +171,26 @@ public final class OfferingsService {
 
     /// Drop the cached offerings; next `current()` will refetch.
     public func invalidate() {
-        queue.sync {
-            cachedOfferings = nil
-            cachedAt = nil
-        }
+        queue.sync { clearCache() }
+    }
+
+    // Called on the service queue. Earlier fetches may finish but cannot repopulate this scope.
+    private func clearCache() {
+        scope = UUID()
+        fetchID = UUID()
+        cachedOfferings = nil
+        cachedAt = nil
+        cachedFetchID = nil
+        inflightFetch = nil
     }
 
     // MARK: Internals
 
-    private func performFetch() async throws -> Offerings {
-        let (urlOpt, apiKeyOpt, legacyMetadata) = queue.sync { (self.serverURL, self.apiKey, self.legacyMetadata) }
+    private func performFetch(
+        id: UUID,
+        configuration: (String?, String?, Bool, UUID)
+    ) async throws -> Offerings {
+        let (urlOpt, apiKeyOpt, legacyMetadata, scope) = configuration
         guard let apiKey = apiKeyOpt, !apiKey.isEmpty else {
             throw PurchasesError.notConfigured
         }
@@ -208,7 +233,40 @@ public final class OfferingsService {
                 }
             }
         }
-        let storeProducts = await productResolver.resolve(productIdentifiers: allProductIds)
+        let catalog: ([StoreProduct]) -> Offerings = { products in
+            Self.makeOfferings(rawOfferings, currentOfferingId: currentOfferingId,
+                               legacyMetadata: legacyMetadata, storeProducts: products)
+        }
+        let storeProducts = await storeLookup.prices(
+            for: allProductIds, scope: scope, resolver: productResolver,
+            timeout: storeProductTimeoutNanoseconds
+        ) { [weak self] products in
+            // A late answer may improve the current paywall, never a newer catalog or account.
+            if !products.isEmpty { _ = self?.cache(catalog(products), id: id, provisional: false) }
+        }
+        return cache(catalog(storeProducts ?? []), id: id,
+                     provisional: storeProducts == nil)
+    }
+
+    private func cache(_ offerings: Offerings, id: UUID, provisional: Bool) -> Offerings {
+        queue.sync {
+            guard fetchID == id else { return offerings }
+            // StoreKit can finish after the timer fires but before the fallback is cached.
+            if provisional, cachedFetchID == id, freshFor == Self.cacheTTL, let cachedOfferings {
+                return cachedOfferings
+            }
+            cachedOfferings = offerings
+            cachedFetchID = id
+            cachedAt = now()
+            freshFor = provisional ? Self.retryEnrichmentAfter : Self.cacheTTL
+            return offerings
+        }
+    }
+
+    private static func makeOfferings(
+        _ rawOfferings: [[String: Any]], currentOfferingId: String?,
+        legacyMetadata: Bool, storeProducts: [StoreProduct]
+    ) -> Offerings {
         let productById = Dictionary(uniqueKeysWithValues: storeProducts.map { ($0.productIdentifier, $0) })
 
         // Build the Swiss Knife Offerings struct.
@@ -259,12 +317,7 @@ public final class OfferingsService {
             currentOffering = allOfferings.values.first
         }
 
-        let offerings = Offerings(all: allOfferings, current: currentOffering)
-        queue.sync {
-            cachedOfferings = offerings
-            cachedAt = now()
-        }
-        return offerings
+        return Offerings(all: allOfferings, current: currentOffering)
     }
 
     /// One backend metadata value as `Offering.metadata` holds it: a string
@@ -300,7 +353,7 @@ public final class OfferingsService {
         return String(describing: value)
     }
 
-    private func parsePackageType(_ raw: String?) -> PackageType {
+    private static func parsePackageType(_ raw: String?) -> PackageType {
         switch raw {
         case "monthly": return .monthly
         case "annual": return .annual
@@ -319,7 +372,7 @@ public final class OfferingsService {
     /// dashboard-configured value rather than a live storefront query — fine
     /// for paywall rendering when StoreKit is unavailable (offline first
     /// launch, sandbox config glitches).
-    private func fallbackStoreProduct(rawPkg: [String: Any], productId: String) -> StoreProduct {
+    private static func fallbackStoreProduct(rawPkg: [String: Any], productId: String) -> StoreProduct {
         let name = (rawPkg["name"] as? String) ?? productId
         let priceVal = (rawPkg["price"] as? Double) ?? 0
         let durationDays = (rawPkg["duration_days"] as? Int) ?? 30
@@ -337,7 +390,9 @@ public final class OfferingsService {
             subscriptionPeriod: type.isSubscription ? subscriptionPeriodFromDays(durationDays) : nil,
             introductoryDiscount: nil,
             discounts: [],
-            productType: type
+            productType: type,
+            // displayPrice above is "$%.2f"; derived prices read the same.
+            priceLocale: Locale(identifier: "en_US")
         )
     }
 
@@ -353,7 +408,7 @@ public final class OfferingsService {
         return durationDays == 0 ? .unknown : .autoRenewableSubscription
     }
 
-    private func subscriptionPeriodFromDays(_ days: Int) -> SubscriptionPeriod? {
+    private static func subscriptionPeriodFromDays(_ days: Int) -> SubscriptionPeriod? {
         switch days {
         case 7: return SubscriptionPeriod(value: 1, unit: .week)
         case 28...32: return SubscriptionPeriod(value: 1, unit: .month)
@@ -421,6 +476,100 @@ internal final class BackendHttpClientOfferingsTransport: OfferingsTransport {
                 throw error
             }
         }
+    }
+}
+
+// A caller can stop waiting on a shared task without cancelling the request needed by other callers.
+private func awaitSharedOfferings(_ task: Task<Offerings, Error>) async throws -> Offerings {
+    try Task.checkCancellation()
+    let (stream, result) = AsyncStream<Result<Offerings, Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    let listener = Task {
+        result.yield(await task.result)
+        result.finish()
+    }
+    defer {
+        listener.cancel()
+        result.finish()
+    }
+    var iterator = stream.makeAsyncIterator()
+    guard let value = await iterator.next() else { throw CancellationError() }
+    try Task.checkCancellation()
+    return try value.get()
+}
+
+// StoreKit can ignore cancellation while talking to its daemon. Keep at most one lookup running:
+// a slow answer can still localize prices, and a stalled daemon cannot accumulate work on refresh.
+private actor StorePriceLookup {
+    private struct Key: Equatable {
+        let scope: UUID
+        let ids: Set<String>
+    }
+    private struct Read {
+        let key: Key
+        let resolver: StoreProductResolver
+        let result: AsyncStream<[StoreProduct]>.Continuation
+        let applyLate: ([StoreProduct]) -> Void
+    }
+    private var sequence = 0
+    private var waiting: [Int: Read] = [:]
+    private var active: (id: Int, read: Read)?
+
+    func prices(for ids: Set<String>, scope: UUID, resolver: StoreProductResolver, timeout: UInt64,
+                onLate: @escaping ([StoreProduct]) -> Void) async -> [StoreProduct]? {
+        guard !ids.isEmpty else { return [] }
+        sequence += 1
+        let id = sequence
+        let (stream, result) = AsyncStream<[StoreProduct]>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let read = Read(key: Key(scope: scope, ids: ids), resolver: resolver, result: result, applyLate: onLate)
+        waiting[id] = read
+        if active?.read.key == read.key { active = (id, read) }
+        startNextIfIdle()
+
+        let timer = Task {
+            do {
+                try await Task.sleep(nanoseconds: timeout)
+                expire(id)
+            } catch {
+                // StoreKit answered before this reader's deadline.
+            }
+        }
+        defer {
+            timer.cancel()
+            expire(id)
+        }
+        var iterator = stream.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    private func expire(_ id: Int) {
+        waiting.removeValue(forKey: id)?.result.finish()
+    }
+
+    private func startNextIfIdle() {
+        guard active == nil, let firstID = waiting.keys.min(), let first = waiting[firstID] else { return }
+        // Registrations with this scope and the same SKUs share one platform lookup.
+        let matching = waiting.filter { $0.value.key == first.key }
+        guard let latest = matching.max(by: { $0.key < $1.key }) else { return }
+        active = (latest.key, latest.value)
+        Task {
+            let products = await first.resolver.resolve(productIdentifiers: first.key.ids)
+            complete(products)
+        }
+    }
+
+    private func complete(_ products: [StoreProduct]) {
+        guard let active else { return }
+        var deliveredToLatest = false
+        for (id, read) in waiting where read.key == active.read.key {
+            waiting.removeValue(forKey: id)
+            let delivery = read.result.yield(products)
+            if id == active.id, case .enqueued = delivery { deliveredToLatest = true }
+            read.result.finish()
+        }
+        if !deliveredToLatest { active.read.applyLate(products) }
+        self.active = nil
+        // A reconfigure during a healthy lookup gets its own fresh result within its original deadline.
+        startNextIfIdle()
     }
 }
 
@@ -496,7 +645,8 @@ internal final class StoreKit2ProductResolver: StoreProductResolver {
             subscriptionPeriod: period,
             introductoryDiscount: introDiscount,
             discounts: discounts,
-            productType: productType(p.type)
+            productType: productType(p.type),
+            priceLocale: p.priceFormatStyle.locale
         )
     }
 

@@ -191,6 +191,24 @@ public final class PurchaseService {
         /// First posted as a silent sync (an earlier run's transaction of
         /// unknown buyer), which the retries keep.
         let silentSync: Bool
+        /// First posted with `restore: true` (a Restore, or the settle after
+        /// an account reset), which the retries keep.
+        var restore: Bool = false
+        /// First posted by `restorePurchases()` as the explicit claim of a
+        /// transaction held for a Restore (`HeldTransaction.awaitingRestore`):
+        /// the retries post it as that claim too, instead of skipping it as
+        /// one still waiting for a Restore.
+        var claimsHeld: Bool = false
+        /// A consumable: finishing it consumes it. Decides what a reset that
+        /// follows the buyer's deletion holds it as (`claims(from:owesSettle:)`).
+        var consumable: Bool = false
+        /// It carries an `appAccountToken` that is not its subject's own
+        /// (`carriesForeignToken`): another account of the app bought it
+        /// (`Transaction.updates` posts every delivery for the subject
+        /// signed in, whatever its token). A reset that follows the
+        /// subject's deletion never claims it for the new subject (D5);
+        /// `claims(from:owesSettle:)` treats it as a silent sync's.
+        var foreignToken: Bool = false
     }
 
     /// Transactions Apple completed that the backend has not recorded yet, as
@@ -239,6 +257,15 @@ public final class PurchaseService {
         }
         return unfinished
     }
+
+    // MARK: Purchase flows open (guarded by `queue`)
+
+    /// Store purchase flows running now (`purchase(...)`, sheet to settle).
+    /// `Identity.deleteAccount()` refuses to start while one is open.
+    private var purchaseFlowsOpen = 0
+
+    /// Whether a store purchase flow is open right now.
+    internal var isPurchaseFlowOpen: Bool { queue.sync { purchaseFlowsOpen > 0 } }
 
     // MARK: Transaction.updates observer
 
@@ -343,12 +370,18 @@ public final class PurchaseService {
             serverSyncRetryDelays = [15, 60, 300]
             credentialRetryBounds = PurchaseService.defaultCredentialRetryBounds
             unfinishedTransactionsSource = PurchaseService.defaultUnfinishedTransactions
+            purchaseFlowsOpen = 0
         }
     }
 
     /// Ids of transactions waiting for the backend (test introspection).
     internal var pendingServerSyncForTesting: [String: PendingSync] {
         queue.sync { pendingServerSync }
+    }
+
+    /// Pretend `count` store purchase flows are open (test seam).
+    internal func _setPurchaseFlowsOpenForTesting(_ count: Int) {
+        queue.sync { purchaseFlowsOpen = count }
     }
 
     /// Wait for the retry pass running now, if any.
@@ -385,6 +418,11 @@ public final class PurchaseService {
         productIdentifier: String,
         appAccountToken: UUID? = nil
     ) async throws -> SwissKnife.PurchaseResult {
+        // An account deletion in flight: refused before any store sheet
+        // opens (spec §12.4).
+        if DeletionHold.isActive { throw SwissKnife.Identity.DeletionError.pending() }
+        queue.sync { purchaseFlowsOpen += 1 }
+        defer { queue.sync { purchaseFlowsOpen -= 1 } }
         // 1) Resolve the StoreKit Product. `Product.products(for:)` returns
         //    empty on unknown IDs rather than throwing; we surface the
         //    typed PurchasesError so callers don't have to special-case.
@@ -433,12 +471,30 @@ public final class PurchaseService {
     /// verified JWS to the backend, refreshes the cache, and returns the
     /// resulting CustomerInfo. Empty entitlements + no error is the
     /// "restore-on-fresh-install with nothing to restore" path.
+    ///
+    /// Every post carries `restore: true`. When the backend answers that the
+    /// current subject was deleted (`subject_deleted`), the device runs the
+    /// complete local reset and the restore posts everything once more under
+    /// the new anonymous id; a failure of that second post is thrown, not
+    /// swallowed, so the app never shows "nothing to restore" for it.
+    ///
+    /// It also claims the unfinished transactions held for a deleted
+    /// subject (`HeldTransaction`): a consumable such a subject bought is
+    /// not in `currentEntitlements`, so this is how a Restore reaches it. Each
+    /// is finished once its `restore: true` post is recorded.
     @available(iOS 15.0, macOS 12.0, *)
     public func restorePurchases() async throws -> CustomerInfo {
+        if DeletionHold.isActive { throw SwissKnife.Identity.DeletionError.pending() }
         await syncWithAppStore()
-        for candidate in await currentEntitlementsSource() {
+        let candidates = await currentEntitlementsSource()
+        var subjectWasDeleted = false
+        for candidate in candidates {
             do {
-                try await post(candidate.facts, jws: candidate.jws)
+                if try await post(candidate.facts, jws: candidate.jws, restore: true) == .subjectDeleted {
+                    // The device has reset; the rest go under the new id.
+                    subjectWasDeleted = true
+                    break
+                }
                 emit(candidate.facts.event(kind: .restore, serverConfirmed: true))
             } catch {
                 os_log(
@@ -453,6 +509,20 @@ public final class PurchaseService {
                 // abort the whole restore.
             }
         }
+        if subjectWasDeleted {
+            var firstFailure: Error?
+            for candidate in candidates {
+                do {
+                    try await post(candidate.facts, jws: candidate.jws, restore: true, resetsOnSubjectDeleted: false)
+                    emit(candidate.facts.event(kind: .restore, serverConfirmed: true))
+                } catch {
+                    emit(candidate.facts.event(kind: .restore, serverConfirmed: false))
+                    if firstFailure == nil { firstFailure = error }
+                }
+            }
+            if let firstFailure { throw firstFailure }
+        }
+        await claimHeldTransactions()
         // Always end with a refresh so the cache reflects whatever the
         // backend believes the user now owns — even when there was nothing
         // to validate, we want to surface the latest server-side state.
@@ -512,6 +582,8 @@ public final class PurchaseService {
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
                 guard !Task.isCancelled, let self else { return }
+                // A timer: skipped while an account deletion holds the device.
+                if DeletionHold.isActive { return }
                 // A login still resolving will sync for its user when it
                 // lands; syncing the anonymous subject now would only post
                 // what is about to move.
@@ -605,6 +677,17 @@ public final class PurchaseService {
                     // purchase has changed hands since.
                     outcome.ownedByOtherUsers.append(facts.transactionId)
                     emit(facts.event(kind: .sync, serverConfirmed: false, ownedByAnotherUser: true))
+                case .subjectDeleted:
+                    // The subject this pass posts for was deleted and the
+                    // device has reset: the rest wait for a Restore.
+                    outcome.accepted += 1
+                    emit(facts.event(kind: .sync, serverConfirmed: true))
+                    outcome.readMark = EntitlementsService.shared.readMark()
+                    return outcome
+                case .unclaimed, .subjectDeletedElsewhere:
+                    // A deleted user's purchase: it waits for a Restore, and
+                    // is not remembered, so the next sync asks again.
+                    emit(facts.event(kind: .sync, serverConfirmed: false))
                 }
             } catch {
                 outcome.failed += 1
@@ -697,6 +780,19 @@ public final class PurchaseService {
             finish: finish
         )
         switch outcome {
+        case .subjectDeleted(let mark):
+            // Recorded under the deleted subject, the device reset, and posted
+            // once more under the new anonymous id with `restore: true` before
+            // it was finished: the purchase is on the new identity.
+            let info = try await EntitlementsService.shared.refreshOrCachedWithinGrace(startedAfter: mark)
+            return SwissKnife.PurchaseResult(transaction: storeTransaction, customerInfo: info)
+        case .subjectDeletedRepostFailed(let error):
+            // The post under the new identity failed: the purchase rejects
+            // with its error (spec §12.6 step 3), whatever `strict` says. The
+            // transaction stays unfinished and held, so the retries (and
+            // StoreKit's redelivery, after a kill) post it with
+            // `restore: true` until it is recorded.
+            throw error
         case .recorded(let mark):
             do {
                 let info = try await EntitlementsService.shared.refresh(startedAfter: mark)
@@ -722,9 +818,11 @@ public final class PurchaseService {
                 serverSyncError: (error as? PurchasesError)
                     ?? .unknown(message: String(describing: error))
             )
-        case .alreadyInFlight, .ownedByAnotherUser:
-            // Not reachable from a purchase (it never skips and is never a
-            // silent sync), kept total.
+        case .alreadyInFlight, .ownedByAnotherUser, .awaitingRestore:
+            // Not reachable from a purchase but in a race (a `logIn` that
+            // changed the subject while a deleted one's consumable was being
+            // posted: it is held for a Restore), kept total: Apple charged,
+            // so the purchase returns, pending.
             return SwissKnife.PurchaseResult(
                 transaction: storeTransaction,
                 customerInfo: lastKnownCustomerInfo(),
@@ -772,6 +870,21 @@ public final class PurchaseService {
         /// Posted as a silent sync, and the backend holds it for another user:
         /// left unfinished, and not pending for this subject.
         case ownedByAnotherUser
+        /// The subject it was posted for was deleted on the server
+        /// (`subject_deleted`) and the device has run the complete local
+        /// reset; it was posted once more under the new subject with
+        /// `restore: true`, that post was recorded, and only then was it
+        /// finished.
+        case subjectDeleted(mark: UInt64)
+        /// As `subjectDeleted`, but the post under the new subject failed (or
+        /// no reset could run yet): it stays unfinished, held for the claim
+        /// (`HeldTransaction.repost`, which survives a kill) and pending for
+        /// the retries with `restore: true`.
+        case subjectDeletedRepostFailed(Error)
+        /// A consumable the backend holds for a deleted subject that this
+        /// device may not claim by itself: left unfinished (finishing would
+        /// consume it uncredited) for `restorePurchases()`.
+        case awaitingRestore
     }
 
     /// Post one verified transaction and finish it once the backend recorded
@@ -784,6 +897,15 @@ public final class PurchaseService {
     /// POST that may have reached the backend (`backendGrant`). `subject`
     /// (default: the signed-in one) is whom it is posted for, and what a
     /// pending entry remembers; `silentSync` posts it as the sync does.
+    ///
+    /// Account deletion (spec §10.4, §12.6): a transaction answered
+    /// `subject_deleted` for the subject that was current is never finished
+    /// under the deleted subject. It is posted again at once under the new
+    /// subject with `restore: true` (the claim), while this call still holds
+    /// it, and finished only once that post is recorded; until then it is
+    /// held (`DeletionStore.heldTransactions`, persisted), so every later
+    /// post of it, on any path and after a relaunch, is that claim. One held
+    /// for a Restore is skipped unless `claimsHeld` (an explicit Restore).
     internal func settle(
         _ facts: TransactionFacts,
         jws: String,
@@ -792,11 +914,12 @@ public final class PurchaseService {
         reportFailure: Bool = true,
         recoverGrantedPurchase: Bool = false,
         subject explicitSubject: String? = nil,
-        silentSync: Bool = false,
+        silentSync requestedSilentSync: Bool = false,
+        restore requestedRestore: Bool = false,
+        claimsHeld: Bool = false,
         finish: () async -> Void
     ) async -> SettleOutcome {
         let id = facts.transactionId
-        let subject = explicitSubject ?? SwissKnife.backendSubjectId()
         let claimed: Bool = queue.sync {
             if skipIfInFlight && inFlightTransactions.contains(id) { return false }
             inFlightTransactions.insert(id)
@@ -804,9 +927,32 @@ public final class PurchaseService {
         }
         guard claimed else { return .alreadyInFlight }
         defer { _ = queue.sync { inFlightTransactions.remove(id) } }
+
+        var subject = explicitSubject ?? SwissKnife.backendSubjectId()
+        var silentSync = requestedSilentSync
+        var restore = requestedRestore
+        switch DeletionStore.shared.heldTransaction(id) {
+        case .awaitingRestore? where !claimsHeld:
+            return .awaitingRestore
+        case .some:
+            // Held for a deleted subject: every post of it is the claim.
+            subject = SwissKnife.backendSubjectId()
+            silentSync = false
+            restore = true
+        case nil:
+            break
+        }
+        let subjectWasCurrent = subject == SwissKnife.backendSubjectId()
+        let foreignToken = Self.carriesForeignToken(
+            facts, ownToken: subjectWasCurrent ? SwissKnife.defaultAppAccountToken() : nil
+        )
+        let generation = AccountDeletion.shared.resetGeneration
+
         let posted: PostOutcome
         do {
-            posted = try await post(facts, jws: jws, subject: subject, silentSync: silentSync)
+            posted = try await post(
+                facts, jws: jws, subject: subject, silentSync: silentSync, restore: restore, holdsClaim: true
+            )
         } catch {
             if recoverGrantedPurchase,
                let info = await backendGrant(afterFailedPost: error, productId: facts.productId) {
@@ -824,37 +970,152 @@ public final class PurchaseService {
                 emit(facts.event(kind: kind, serverConfirmed: true))
                 return .granted(info)
             }
-            queue.sync {
-                pendingServerSync[id] = PendingSync(subject: subject, silentSync: silentSync)
-                let backOff = serverSyncBackOffLocked(after: error)
-                if backOff > 0 {
-                    let until = Date().addingTimeInterval(backOff)
-                    serverSyncNotBefore = max(serverSyncNotBefore ?? until, until)
+            // A failed explicit claim (a Restore) stays that claim for the
+            // retries: otherwise they would skip it as still waiting for a
+            // Restore, and the entry would never be sent or cleared.
+            var retry = PendingSync(
+                subject: subject, silentSync: silentSync, restore: restore, claimsHeld: claimsHeld,
+                consumable: facts.isConsumable, foreignToken: foreignToken
+            )
+            let current = SwissKnife.backendSubjectId()
+            if subjectWasCurrent, current != subject,
+               AccountDeletion.shared.wasDeletedByReset(subject, after: generation) {
+                if foreignToken {
+                    // Another account's purchase: never claimed for the new
+                    // subject (D5). Held only as a reset holds such a
+                    // pending post (a consumable waits for a Restore when
+                    // no settle is owed).
+                    let owesSettle = DeletionStore.shared.state.postResetSettlePending
+                    let claims = Self.claims(from: [id: retry], owesSettle: owesSettle)
+                    if !claims.isEmpty { DeletionStore.shared.update { $0.holdClaims(claims) } }
+                } else {
+                    // A reset that followed the subject's deletion on the
+                    // server rotated it away while this post was in flight,
+                    // and the answer was lost: it may be recorded under the
+                    // deleted subject, where only a claim reaches it.
+                    // Retried as the claim, under the new subject, held
+                    // across launches.
+                    DeletionStore.shared.hold(id, .repost)
+                    retry = PendingSync(
+                        subject: current, silentSync: false, restore: true, consumable: facts.isConsumable
+                    )
                 }
             }
+            recordFailure(id: id, retry: retry, error: error)
             if reportFailure { emit(facts.event(kind: kind, serverConfirmed: false)) }
-            // Blocked by the host's gate: never sent, and the gate's
-            // reopening posts it (`NetworkGate.resumeQueuedWork`).
-            if (error as? PurchasesError)?.isBlockedByHostNetworkAccess != true {
-                armServerSyncRetries()
-            }
             return .failed(error)
         }
-        if posted == .ownedByAnotherUser {
+
+        switch posted {
+        case .ownedByAnotherUser:
             // A silent sync's answer: the backend holds it for another user
             // and left it there. Not this subject's to record or finish.
             queue.sync { _ = pendingServerSync.removeValue(forKey: id) }
             emit(facts.event(kind: kind, serverConfirmed: false, ownedByAnotherUser: true))
             return .ownedByAnotherUser
+        case .subjectDeleted:
+            return await claimAfterSubjectDeleted(
+                facts, jws: jws, kind: kind, deletedSubject: subject, reportFailure: reportFailure, finish: finish
+            )
+        case .subjectDeletedElsewhere, .unclaimed:
+            // Held by the backend for a deleted subject this device may not
+            // claim by itself. A consumable is left unfinished for a Restore:
+            // finishing it would consume it uncredited. Anything else stays
+            // in `currentEntitlements` once finished, where a Restore claims
+            // it.
+            queue.sync { _ = pendingServerSync.removeValue(forKey: id) }
+            if facts.isConsumable {
+                DeletionStore.shared.hold(id, .awaitingRestore)
+                emit(facts.event(kind: kind, serverConfirmed: false))
+                return .awaitingRestore
+            }
+            let mark = EntitlementsService.shared.readMark()
+            await finish()
+            DeletionStore.shared.release(id)
+            emit(facts.event(kind: kind, serverConfirmed: false))
+            return .recorded(mark: mark)
+        case .recorded:
+            let mark = EntitlementsService.shared.readMark()
+            await finish()
+            DeletionStore.shared.release(id)
+            queue.sync {
+                _ = pendingServerSync.removeValue(forKey: id)
+                serverSyncNotBefore = nil
+            }
+            emit(facts.event(kind: kind, serverConfirmed: true))
+            return .recorded(mark: mark)
+        }
+    }
+
+    /// `post` answered `subject_deleted` for `deletedSubject` and the device
+    /// has reset (spec §12.6 step 3): post it once more under the new subject
+    /// with `restore: true`, still holding the transaction, and finish it only
+    /// once that post is recorded. `post` held it before the reset began (a
+    /// kill during the reset keeps the claim); it is held here again for
+    /// every other way in. A failure leaves it unfinished and pending with
+    /// `restore: true`.
+    private func claimAfterSubjectDeleted(
+        _ facts: TransactionFacts,
+        jws: String,
+        kind: SwissKnife.TransactionEvent.Kind,
+        deletedSubject: String,
+        reportFailure: Bool,
+        finish: () async -> Void
+    ) async -> SettleOutcome {
+        let id = facts.transactionId
+        DeletionStore.shared.hold(id, .repost)
+        let newSubject = SwissKnife.backendSubjectId()
+        guard newSubject != deletedSubject else {
+            // No reset ran (a deletion request waits for its answer): the
+            // claim waits for the reset, whose settle posts it.
+            let held = SwissKnife.Identity.DeletionError.pending()
+            recordFailure(
+                id: id,
+                retry: PendingSync(subject: deletedSubject, silentSync: false, restore: true, consumable: facts.isConsumable),
+                error: held
+            )
+            if reportFailure { emit(facts.event(kind: kind, serverConfirmed: false)) }
+            return .subjectDeletedRepostFailed(held)
+        }
+        do {
+            try await post(facts, jws: jws, subject: newSubject, restore: true, resetsOnSubjectDeleted: false)
+        } catch {
+            recordFailure(
+                id: id,
+                retry: PendingSync(subject: newSubject, silentSync: false, restore: true, consumable: facts.isConsumable),
+                error: error
+            )
+            if reportFailure { emit(facts.event(kind: kind, serverConfirmed: false)) }
+            return .subjectDeletedRepostFailed(error)
         }
         let mark = EntitlementsService.shared.readMark()
         await finish()
+        DeletionStore.shared.release(id)
         queue.sync {
             _ = pendingServerSync.removeValue(forKey: id)
             serverSyncNotBefore = nil
         }
         emit(facts.event(kind: kind, serverConfirmed: true))
-        return .recorded(mark: mark)
+        return .subjectDeleted(mark: mark)
+    }
+
+    /// A post of `id` failed: pending for `retry`, the backend's back-off
+    /// noted, and the timed retries armed unless the post was never sent
+    /// (blocked by the host's gate, or held by a deletion in flight: the
+    /// gate's reopening, a refused deletion, or an acknowledged deletion's
+    /// settle posts it).
+    private func recordFailure(id: String, retry: PendingSync, error: Error) {
+        queue.sync {
+            pendingServerSync[id] = retry
+            let backOff = serverSyncBackOffLocked(after: error)
+            if backOff > 0 {
+                let until = Date().addingTimeInterval(backOff)
+                serverSyncNotBefore = max(serverSyncNotBefore ?? until, until)
+            }
+        }
+        if !error.wasHeldBeforeSending {
+            armServerSyncRetries()
+        }
     }
 
     /// How long the automatic retries wait after `error` (see the file
@@ -877,6 +1138,207 @@ public final class PurchaseService {
         queue.sync { serverSyncNotBefore.map { max(0, $0.timeIntervalSinceNow) } ?? 0 }
     }
 
+    // MARK: Account reset
+
+    /// The posts pending for `subject` (whose first post, or a retry, failed
+    /// and that still wait in this process), by transaction id.
+    internal func pendingPosts(of subject: String) -> [String: PendingSync] {
+        queue.sync { pendingServerSync.filter { $0.value.subject == subject } }
+    }
+
+    /// What a reset that rotates `pending`'s subject away after the server
+    /// deleted it holds each of them as (D3, spec §12.6), before the reset
+    /// drops the pending posts (`forgetIdentity`). A post that failed may
+    /// have been recorded under the deleted subject (a timeout after the
+    /// server answered), where a consumable is held for a claim only: a later
+    /// plain post of it under the new subject is recorded without crediting
+    /// it, and finished, so it would be consumed uncredited.
+    ///
+    /// - The subject's own posts (a purchase, a delivery, a Restore, with no
+    ///   `appAccountToken` or the subject's own): the claim, `.repost`, so
+    ///   the next post of it on any path, and after a relaunch, is under the
+    ///   new subject with `restore: true`.
+    /// - A silent sync's (an earlier run's transaction of unknown buyer),
+    ///   and one carrying another account's token (`foreignToken`, e.g. a
+    ///   renewal of a user who logged out, delivered while the deleted
+    ///   subject was signed in): never claimed for the new subject by this.
+    ///   When the reset owes the post-reset settle, that settle posts it
+    ///   under its ownership rule (D5: one with another account's token is
+    ///   left alone); otherwise a consumable waits for a Restore
+    ///   (`.awaitingRestore`), as one a silent sync found unclaimed, and
+    ///   anything else is left to its own paths.
+    ///
+    /// The caller never replaces a hold already there (`DeletionState.holdClaims`).
+    internal static func claims(from pending: [String: PendingSync], owesSettle: Bool) -> [String: HeldTransaction] {
+        var claims: [String: HeldTransaction] = [:]
+        for (id, entry) in pending {
+            if !entry.silentSync, !entry.foreignToken {
+                claims[id] = .repost
+            } else if !owesSettle, entry.consumable {
+                claims[id] = .awaitingRestore
+            }
+        }
+        return claims
+    }
+
+    /// Whether `facts` carries an `appAccountToken` other than `ownToken`,
+    /// the subject's own (`SwissKnife.defaultAppAccountToken()`: a signed-in
+    /// user id that is a UUID; nil for an anonymous subject). The ownership
+    /// rule of the sync and of the post-reset settle: such a transaction was
+    /// bought by another account of the app.
+    internal static func carriesForeignToken(_ facts: TransactionFacts, ownToken: UUID?) -> Bool {
+        guard let token = facts.appAccountToken else { return false }
+        return token != ownToken
+    }
+
+    /// After a reset that owes no post-reset settle (a `wipe()`, the
+    /// `subject_deleted` reset), or none it would run: post the unfinished
+    /// transactions held as `.repost` (claims of a deleted subject's
+    /// purchases: the ones a reset that followed the server's deletion took
+    /// from the pending posts, and the ones quiet mode held while the reset
+    /// waited) under the new subject with `restore: true`, each finished
+    /// only once recorded; a failure stays pending for the retries. Nothing
+    /// else: the other unfinished transactions stay for their own paths
+    /// (D2), and one held for a Restore waits for it. Without the purchase
+    /// engine, StoreKit's redelivery at its configure posts them.
+    internal func claimHeldRepostsAfterReset() async {
+        guard queue.sync(execute: { engineConfigured }) else { return }
+        let held = DeletionStore.shared.state.heldTransactions.filter { $0.value == .repost }
+        guard !held.isEmpty else { return }
+        var recordedAny = false
+        for candidate in await unfinishedTransactionsSource() where held[candidate.facts.transactionId] != nil {
+            let outcome = await settle(
+                candidate.facts,
+                jws: candidate.jws,
+                kind: .restore,
+                skipIfInFlight: true,
+                restore: true,
+                finish: candidate.finish
+            )
+            switch outcome {
+            case .recorded, .subjectDeleted: recordedAny = true
+            default: break
+            }
+        }
+        if recordedAny {
+            await refreshEntitlementsAfterTransactionUpdate(startedAfter: EntitlementsService.shared.readMark())
+        }
+    }
+
+    /// The complete local reset: forget what was synced or pending for the
+    /// identity that went (the ledger, the pending posts, the throttle). The
+    /// store's unfinished transactions stay unfinished for
+    /// `settleUnfinishedAfterReset()`; a reset that followed the server's
+    /// deletion of the identity held its pending posts as claims first
+    /// (`claims(from:owesSettle:)`).
+    internal func forgetIdentity() {
+        ledger.removeAll()
+        queue.sync {
+            pendingServerSync = [:]
+            lastAutomaticSync = [:]
+            timedRetryAttempt = 0
+            serverSyncNotBefore = nil
+        }
+    }
+
+    /// After a reset that owes it (spec §12.3 step 7.2): post the
+    /// transactions the store holds unfinished under the new (current)
+    /// subject with `restore: true`, and finish each the backend records. A
+    /// failure also stays pending for the normal retries.
+    ///
+    /// The ownership rule (spec §12.3, as the sync's): a transaction carrying
+    /// an `appAccountToken` whose digest is not the reset identity's
+    /// (`resetIdentityTokenDigest`, `DeletionState.settleTokenDigest`; nil
+    /// when unknown or anonymous) was bought by another account of the app
+    /// and is left alone, never claimed for the new id; one held for a
+    /// Restore is skipped (`settle`). Returns whether every transaction was
+    /// dealt with: false when a post failed and may succeed later (offline,
+    /// a 5xx after the retries, held before sending) or another path was
+    /// posting one, so the settle is still owed.
+    @discardableResult
+    internal func settleUnfinishedAfterReset(resetIdentityTokenDigest: String? = nil) async -> Bool {
+        let subject = SwissKnife.backendSubjectId()
+        var recordedAny = false
+        var complete = true
+        let unfinished = await unfinishedTransactionsSource()
+        pruneHeldTransactions(keeping: unfinished)
+        for candidate in unfinished {
+            if Task.isCancelled {
+                complete = false
+                break
+            }
+            let facts = candidate.facts
+            if let token = facts.appAccountToken,
+               DeletionState.settleTokenDigest(token) != resetIdentityTokenDigest,
+               DeletionStore.shared.heldTransaction(facts.transactionId) == nil {
+                continue
+            }
+            let outcome = await settle(
+                facts,
+                jws: candidate.jws,
+                kind: .restore,
+                skipIfInFlight: true,
+                subject: subject,
+                restore: true,
+                finish: candidate.finish
+            )
+            switch outcome {
+            case .recorded, .subjectDeleted: recordedAny = true
+            case .alreadyInFlight: complete = false
+            case .failed(let error), .subjectDeletedRepostFailed(let error):
+                if Self.mayLaterBeRecorded(after: error) { complete = false }
+            case .granted, .ownedByAnotherUser, .awaitingRestore: break
+            }
+        }
+        if recordedAny {
+            await refreshEntitlementsAfterTransactionUpdate(startedAfter: EntitlementsService.shared.readMark())
+        }
+        return complete
+    }
+
+    /// Whether a post that failed with `error` may be recorded when sent
+    /// again: anything but the backend's final refusal of the transaction
+    /// (a 4xx it answers the same way every time).
+    private static func mayLaterBeRecorded(after error: Error) -> Bool {
+        switch error as? PurchasesError {
+        case .backendRejected?, .receiptAlreadyInUse?, .verificationFailed?: return false
+        default: return true
+        }
+    }
+
+    /// `restorePurchases()`: claim every unfinished transaction held for a
+    /// deleted subject (a Restore is the explicit claim the ones waiting for
+    /// it need), under the current subject with `restore: true`.
+    @available(iOS 15.0, macOS 12.0, *)
+    private func claimHeldTransactions() async {
+        let held = DeletionStore.shared.state.heldTransactions
+        guard !held.isEmpty else { return }
+        for candidate in await unfinishedTransactionsSource() where held[candidate.facts.transactionId] != nil {
+            _ = await settle(
+                candidate.facts,
+                jws: candidate.jws,
+                kind: .restore,
+                skipIfInFlight: true,
+                restore: true,
+                claimsHeld: true,
+                finish: candidate.finish
+            )
+        }
+    }
+
+    /// Forget held transactions StoreKit no longer holds unfinished (finished
+    /// elsewhere), keeping any being posted now.
+    private func pruneHeldTransactions(keeping unfinished: [UnfinishedTransaction]) {
+        let held = DeletionStore.shared.state.heldTransactions
+        guard !held.isEmpty else { return }
+        let keep = Set(unfinished.map { $0.facts.transactionId }).union(queue.sync { inFlightTransactions })
+        let gone = held.keys.filter { !keep.contains($0) }
+        guard !gone.isEmpty else { return }
+        DeletionStore.shared.update { state in
+            for id in gone { state.heldTransactions.removeValue(forKey: id) }
+        }
+    }
+
     // MARK: Retrying what the backend has not recorded
 
     /// Whether a transaction the signed-in subject bought is still waiting
@@ -897,25 +1359,36 @@ public final class PurchaseService {
     /// unfinished transaction of unknown buyer is skipped when its
     /// `appAccountToken` is not the signed-in user's, and otherwise posted
     /// as a silent sync.
+    ///
+    /// `skippingHeld` (the settle before an account deletion, spec §12.3
+    /// step 2) leaves the transactions held for a deleted subject's claim
+    /// alone: they belong to that subject's successor, not to the identity
+    /// about to be deleted, and the settle after the reset claims them.
     @discardableResult
-    internal func retryPendingServerSync(onlyPending: Bool) async -> Bool {
+    internal func retryPendingServerSync(onlyPending: Bool, skippingHeld: Bool = false) async -> Bool {
         let subject = SwissKnife.backendSubjectId()
         let (pending, automaticTokens) = queue.sync { (pendingServerSync, settings.automaticAppAccountToken) }
         if onlyPending && !pending.values.contains(where: { $0.subject == subject }) { return true }
         let ownToken = automaticTokens ? SwissKnife.defaultAppAccountToken() : nil
         let unfinished = await unfinishedTransactionsSource()
+        if !onlyPending { pruneHeldTransactions(keeping: unfinished) }
+        let held = DeletionStore.shared.state.heldTransactions
         var recordedAny = false
         for candidate in unfinished {
             let facts = candidate.facts
             let entry = pending[facts.transactionId]
+            let heldReason = held[facts.transactionId]
+            if skippingHeld, heldReason != nil { continue }
             if let entry {
                 // Bought by another subject (a logIn / logOut since): it waits
                 // for its buyer, never posted for whoever is signed in now.
                 guard entry.subject == subject else { continue }
-            } else {
+            } else if heldReason == nil {
                 if onlyPending { continue }
                 // Bought with another account's token: the sync's rule.
                 if let token = facts.appAccountToken, token != ownToken { continue }
+            } else if onlyPending {
+                continue
             }
             let outcome = await settle(
                 facts,
@@ -925,9 +1398,14 @@ public final class PurchaseService {
                 reportFailure: entry == nil,
                 subject: entry?.subject ?? subject,
                 silentSync: entry?.silentSync ?? true,
+                restore: entry?.restore ?? false,
+                claimsHeld: entry?.claimsHeld ?? false,
                 finish: candidate.finish
             )
-            if case .recorded = outcome { recordedAny = true }
+            switch outcome {
+            case .recorded, .subjectDeleted: recordedAny = true
+            default: break
+            }
         }
         let left: Bool = queue.sync {
             // A pending one StoreKit no longer holds was finished elsewhere.
@@ -966,7 +1444,7 @@ public final class PurchaseService {
                 // In the task, not on the caller's thread: the host's
                 // `requestFilter` is promised a background thread.
                 let request = self.http.networkRequest(method: "POST", path: Self.validatePath)
-                if request.map(NetworkGate.allows) ?? true {
+                if request.map(NetworkGate.allows) ?? true, !DeletionHold.isActive {
                     await self.retryPendingServerSync(onlyPending: true)
                 }
                 self.queue.sync { self.retryTask = nil }
@@ -1037,11 +1515,11 @@ public final class PurchaseService {
                 finish: { await transaction.finish() }
             )
             switch outcome {
-            case .recorded(let mark):
+            case .recorded(let mark), .subjectDeleted(let mark):
                 await refreshEntitlementsAfterTransactionUpdate(startedAfter: mark)
             case .granted:
                 break // only a purchase asks for the grant read
-            case .failed(let error):
+            case .failed(let error), .subjectDeletedRepostFailed(let error):
                 // Left unfinished, as before: StoreKit redelivers it, and the
                 // retries post it again in this process.
                 os_log(
@@ -1058,7 +1536,7 @@ public final class PurchaseService {
                         startedAfter: EntitlementsService.shared.readMark()
                     )
                 }
-            case .alreadyInFlight, .ownedByAnotherUser:
+            case .alreadyInFlight, .ownedByAnotherUser, .awaitingRestore:
                 break
             }
         case .unverified(let transaction, let error):
@@ -1104,28 +1582,82 @@ public final class PurchaseService {
         case recorded
         /// Silent sync only: held for another user and left with them.
         case ownedByAnotherUser
+        /// Recorded under the deleted subject: the answer says the posted
+        /// subject was deleted (`subject_deleted`), and the device has reset
+        /// away from it before this returned, by this answer (it was the
+        /// current subject) or by a reset that ran while the post was in
+        /// flight (it was the current subject when sent).
+        case subjectDeleted
+        /// `subject_deleted` for a subject that was not the current one when
+        /// it was posted: no reset; the backend keeps it for the deleted
+        /// subject, where only a Restore claims it.
+        case subjectDeletedElsewhere
+        /// Silent sync only: a deleted user's purchase, which waits for a
+        /// Restore (`unclaimed`).
+        case unclaimed
     }
 
     /// POST one transaction and, once the backend recorded it for `subject`,
     /// remember it so a sync does not send it again. `silentSync` marks a
     /// sync's post: the backend then never moves a purchase another user
     /// holds (`.ownedByAnotherUser`, not remembered).
+    ///
+    /// `restore` adds `restore: true` to the body (a Restore, the settle after
+    /// a reset, the re-post after `subject_deleted`); never a purchase, a
+    /// `Transaction.updates` delivery or a silent sync. An answer carrying
+    /// `subject_deleted` for `subject` while it is the SDK's current subject
+    /// runs the complete local reset first (`resetsOnSubjectDeleted`) and
+    /// returns `.subjectDeleted`; for any other subject it resets nothing.
+    ///
+    /// `holdsClaim` (an unfinished transaction, `settle`): on that answer the
+    /// transaction is held for the claim (`HeldTransaction.repost`, persisted)
+    /// BEFORE the reset starts. The reset may take long (in a host-managed app
+    /// it waits for the host) and the process may die during it; StoreKit then
+    /// redelivers the transaction at the next launch, and only the hold makes
+    /// that delivery's post the claim (`restore: true`) instead of a plain
+    /// post that the server would record without crediting it.
     @discardableResult
     internal func post(
         _ facts: TransactionFacts,
         jws: String,
         subject: String = SwissKnife.backendSubjectId(),
-        silentSync: Bool = false
+        silentSync: Bool = false,
+        restore: Bool = false,
+        resetsOnSubjectDeleted: Bool = true,
+        holdsClaim: Bool = false
     ) async throws -> PostOutcome {
+        let wasCurrent = subject == SwissKnife.backendSubjectId()
+        let generation = AccountDeletion.shared.resetGeneration
         let outcome = try await validateTransactionWithBackend(
             transactionId: facts.transactionId,
             productId: facts.productId,
             jws: jws,
             userId: subject,
-            silentSync: silentSync
+            silentSync: silentSync,
+            restore: restore
         )
-        if outcome == .recorded {
+        switch outcome {
+        case .recorded:
             ledger.insert(fingerprint(subject: subject, transactionId: facts.transactionId))
+        case .subjectDeleted:
+            // A re-post (already under the new subject) never resets again.
+            guard resetsOnSubjectDeleted else { return .recorded }
+            if subject == SwissKnife.backendSubjectId() {
+                if holdsClaim { DeletionStore.shared.hold(facts.transactionId, .repost) }
+                await AccountDeletion.shared.resetForSubjectDeleted(subject: subject)
+                return .subjectDeleted
+            }
+            // Rotated away while in flight (another answer's reset, a
+            // deletion acknowledged meanwhile): the same purchase of the
+            // deleted subject, claimed under the new one. A `logIn` /
+            // `logOut` is not a reset and does not count.
+            if wasCurrent, AccountDeletion.shared.resetGeneration != generation {
+                if holdsClaim { DeletionStore.shared.hold(facts.transactionId, .repost) }
+                return .subjectDeleted
+            }
+            return .subjectDeletedElsewhere
+        case .ownedByAnotherUser, .unclaimed, .subjectDeletedElsewhere:
+            break
         }
         return outcome
     }
@@ -1151,7 +1683,8 @@ public final class PurchaseService {
         productId: String,
         jws: String,
         userId: String,
-        silentSync: Bool
+        silentSync: Bool,
+        restore: Bool
     ) async throws -> PostOutcome {
         var body: [String: Any] = [
             "user_id": userId,
@@ -1168,6 +1701,9 @@ public final class PurchaseService {
         // Only a sync sends it: a purchase and a Restore button keep the
         // app's transfer setting.
         if silentSync { body["silent_sync"] = true }
+        // A Restore (or a post under a new identity after a reset): the
+        // backend may then claim a deleted user's purchase for this subject.
+        if restore { body["restore"] = true }
         let data = try JSONSerialization.data(withJSONObject: body, options: [])
         // The long write budget: one attempt may wait up to 60 s for the
         // backend to read the store and record the purchase, instead of 20 s
@@ -1180,8 +1716,31 @@ public final class PurchaseService {
             body: data,
             budget: .idempotentWrite
         )
+        if Self.subjectDeleted(in: response) { return .subjectDeleted }
         guard silentSync else { return .recorded }
+        if Self.unclaimed(in: response) { return .unclaimed }
         return Self.ownedElsewhere(in: response) ? .ownedByAnotherUser : .recorded
+    }
+
+    /// Whether a silent sync's answer says the posted transaction is a
+    /// deleted user's purchase waiting for a Restore: `unclaimed.count > 0`.
+    internal static func unclaimed(in response: Data) -> Bool {
+        guard
+            let json = (try? JSONSerialization.jsonObject(with: response)) as? [String: Any],
+            let report = json["unclaimed"] as? [String: Any],
+            let count = report["count"] as? Int
+        else { return false }
+        return count > 0
+    }
+
+    /// Whether a validate answer says the posted subject was deleted
+    /// (`subject_deleted: "user_id" | "anonymous_id"`).
+    internal static func subjectDeleted(in response: Data) -> Bool {
+        guard
+            let json = (try? JSONSerialization.jsonObject(with: response)) as? [String: Any],
+            let role = json["subject_deleted"] as? String
+        else { return false }
+        return !role.isEmpty
     }
 
     /// Whether a silent sync's answer says the posted transaction is held

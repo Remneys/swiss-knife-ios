@@ -7,7 +7,7 @@
 # SwissKnifeiOS.podspec, under the same tag and version.
 Pod::Spec.new do |s|
   s.name         = "SwissKnifeNotificationService"
-  s.version      = "0.8.1"
+  s.version      = "0.9.0"
   s.summary      = "Swiss Knife push — UNNotificationServiceExtension base class (image attachments, received tracking)."
   s.homepage     = "https://github.com/Remneys/swiss-knife-ios"
   s.license      = { :type => "MIT", :file => "LICENSE" }

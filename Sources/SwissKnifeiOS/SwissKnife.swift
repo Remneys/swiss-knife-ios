@@ -178,6 +178,11 @@ public final class SwissKnife: NSObject {
     ) {
         if rejectsBlankApiKey(apiKey, entryPoint: "configureCore") { return }
 
+        // Before identity is seeded and before anything is sent: finish a
+        // reset an account deletion acknowledged before the process died (or
+        // before a reinstall; the Keychain kept the marker).
+        AccountDeletion.shared.prepareAtConfigure()
+
         let level = logLevel.flatMap(parseLogLevel) ?? .warn
         let (resolvedAppUserID, isAnonymous) = resolveConfiguredIdentity(appUserID)
 
@@ -222,6 +227,9 @@ public final class SwissKnife: NSObject {
         // Push: if this install has used swiss-push before, resume
         // foreground re-sync and drain queued events. No-op otherwise.
         Notifications.resumeIfEngaged()
+        // Account deletion: repeat a request waiting for its answer, send
+        // deferred ones, hand an acknowledged reset to the host.
+        AccountDeletion.shared.resumeAfterConfigure()
     }
 
     /// Configure the purchase engine: StoreKit 2 transaction observation,
@@ -256,6 +264,13 @@ public final class SwissKnife: NSObject {
             String(apiKey.prefix(8)),
             proxyURL ?? "nil"
         )
+
+        // Before the identity is resolved and seeded (it reads the DeviceID
+        // a finished reset rotates) and before the `Transaction.updates`
+        // listener starts: finish a reset an account deletion left
+        // acknowledged (a purchases-only app has no `configureCore` to do it).
+        // Once per process, so a `configure` that ran core first skips it.
+        AccountDeletion.shared.prepareAtConfigure()
 
         let (resolvedAppUserID, isAnonymous) = resolveConfiguredIdentity(appUserID)
         shared.stateQueue.sync {
@@ -302,6 +317,14 @@ public final class SwissKnife: NSObject {
         // no UI, nothing sent when nothing is new). Off with
         // `PurchasesConfiguration(syncEntitlementsAutomatically: false)`.
         PurchaseService.shared.scheduleAutomaticSync(trigger: .configure)
+
+        // A reset that ran while the purchase engine was off left the store's
+        // unfinished transactions to post under the new id (`restore: true`).
+        Task { await AccountDeletion.shared.settleAfterReset() }
+        // Account deletion: repeat a request waiting for its answer, send
+        // deferred ones, hand an acknowledged reset to the host (once per
+        // process; a no-op when core already did it).
+        AccountDeletion.shared.resumeAfterConfigure()
     }
 
     /// True (after logging an error) when `apiKey` is empty or whitespace.
@@ -390,6 +413,8 @@ public final class SwissKnife: NSObject {
     ///     (`https://api.swiss-knife.dev`), matching `configure(proxyURL:)`.
     public static func ensureObservabilityBackend(apiKey: String, serverURL: String?) {
         guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        // Before the anonymous id below is read: see `configureCore`.
+        AccountDeletion.shared.prepareAtConfigure()
         let normalizedServerURL: String? = {
             guard var trimmed = serverURL?.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 return nil
@@ -434,6 +459,7 @@ public final class SwissKnife: NSObject {
                 apiKey: apiKey,
                 userId: anonymousFallbackId
             )
+            AccountDeletion.shared.resumeAfterConfigure()
         }
 
         os_log(
@@ -778,13 +804,13 @@ public final class SwissKnife: NSObject {
     /// Reset legacy state to a fresh anonymous identity. Used by
     /// `Identity.reset()` and `Identity.wipe()` so the deprecated
     /// accessors reflect the post-reset world.
-    internal static func identityResetLocalState() {
+    internal static func identityResetLocalState(notifyPush: Bool = true) {
         let anonId = "$SKAnonymousID:" + DeviceID.get()
         shared.stateQueue.sync {
             shared.currentAppUserID = anonId
             shared.currentIsAnonymous = true
         }
-        Notifications.identityChanged(loggedOut: true)
+        if notifyPush { Notifications.identityChanged(loggedOut: true) }
     }
 
     // MARK: Subscriber attributes (unchanged from Phase 3 — AttributesClient)

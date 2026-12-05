@@ -312,6 +312,12 @@ public final class EntitlementsService {
     /// own callers, but is never cached over a newer one.
     @discardableResult
     internal func refresh(startedAfter mark: UInt64) async throws -> CustomerInfo {
+        try await refresh(startedAfter: mark, resetsOnSubjectDeleted: true)
+    }
+
+    /// `resetsOnSubjectDeleted` false is the re-read right after a
+    /// `subject_deleted` reset: one reset per read, never a loop.
+    private func refresh(startedAfter mark: UInt64, resetsOnSubjectDeleted: Bool) async throws -> CustomerInfo {
         // Capture the in-flight task under the queue lock so we coalesce
         // racing callers without holding the lock across the network call.
         let task: Task<CustomerInfo, Error> = queue.sync {
@@ -329,7 +335,7 @@ public final class EntitlementsService {
                         if self.inflightRefresh?.read == read { self.inflightRefresh = nil }
                     }
                 }
-                return try await self.performRefresh(read: read)
+                return try await self.performRefresh(read: read, resetsOnSubjectDeleted: resetsOnSubjectDeleted)
             }
             inflightRefresh = (read, newTask)
             return newTask
@@ -356,6 +362,9 @@ public final class EntitlementsService {
     /// A failure keeps the cache. Returns whether it read the backend.
     @discardableResult
     internal func refreshIfOlderThan(_ maxAge: TimeInterval) async -> Bool {
+        // A timer, not a caller: skipped while an account deletion holds the
+        // device (spec §12.4).
+        if DeletionHold.isActive { return false }
         guard let age = cacheAge(), age > maxAge else { return false }
         do {
             _ = try await refresh()
@@ -400,6 +409,29 @@ public final class EntitlementsService {
             cachedSnapshot = nil
             staleMarked = false
             readsSuperseded = readsStarted
+        }
+    }
+
+    /// Invalidate AND key the cache to `subject` (the new anonymous id of a
+    /// reset). `invalidate()` alone keeps the stored user id, so the next read
+    /// would still be for the identity the reset removed.
+    ///
+    /// `announce` (the complete local reset of an account deletion) also
+    /// hands every `customerInfoStream` subscriber the new identity's empty
+    /// CustomerInfo, so a listener gating premium UI drops the old user's
+    /// entitlements at once instead of at the next successful read (Android
+    /// notifies its listeners the same way).
+    internal func rekey(to subject: String, announce: Bool = false) {
+        queue.sync {
+            clearDiskLocked()
+            cachedSnapshot = nil
+            staleMarked = false
+            currentUserId = subject
+            readsSuperseded = readsStarted
+            if announce {
+                let empty = CustomerInfo.empty(originalAppUserId: subject)
+                for c in streamContinuations.values { c.yield(empty) }
+            }
         }
     }
 
@@ -505,7 +537,7 @@ public final class EntitlementsService {
 
     // MARK: Internals — refresh implementation
 
-    private func performRefresh(read: UInt64) async throws -> CustomerInfo {
+    private func performRefresh(read: UInt64, resetsOnSubjectDeleted: Bool = true) async throws -> CustomerInfo {
         let (urlOpt, apiKey, userId) = queue.sync {
             (self.serverURL, self.apiKey, self.currentUserId)
         }
@@ -553,6 +585,17 @@ public final class EntitlementsService {
                 )
             }
         }
+        // `subject_deleted` (spec §12.6): the subject read was deleted on the
+        // server. When it is the SDK's current subject, the device runs the
+        // complete local reset and the read is made again under the new
+        // anonymous id. Not cached either way: it describes a deleted subject.
+        if Self.carriesSubjectDeleted(response.body) {
+            if resetsOnSubjectDeleted, effectiveUserId == SwissKnife.backendSubjectId() {
+                await AccountDeletion.shared.resetForSubjectDeleted(subject: effectiveUserId)
+                return try await refresh(startedAfter: readMark(), resetsOnSubjectDeleted: false)
+            }
+            return CustomerInfo.empty(originalAppUserId: effectiveUserId)
+        }
         let info: CustomerInfo
         do {
             info = try parseCustomerInfo(
@@ -591,6 +634,16 @@ public final class EntitlementsService {
             for c in streamContinuations.values { c.yield(info) }
             return info
         }
+    }
+
+    /// Whether an entitlements answer names its subject deleted
+    /// (`subject_deleted: "user_id" | "anonymous_id"`).
+    static func carriesSubjectDeleted(_ body: Data) -> Bool {
+        guard !body.isEmpty,
+              let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              let role = json["subject_deleted"] as? String
+        else { return false }
+        return !role.isEmpty
     }
 
     /// Parse the backend's `/api/sdk/entitlements/list` JSON response into

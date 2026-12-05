@@ -153,7 +153,9 @@ enum KSCrashReportConverter {
         // ---- the crashed run ----------------------------------------------
         let appVersion = nonEmpty(system["CFBundleShortVersionString"] as? String)
         let appBuild = nonEmpty(system["CFBundleVersion"] as? String)
-        event.dist = appBuild
+        // The crashed run's `Configuration.dist` when it set one, as on that
+        // run's live events; else its build number.
+        event.dist = inputs.context?.dist ?? appBuild
         event.contexts = contexts(system: system, appVersion: appVersion, appBuild: appBuild)
 
         if let ctx = inputs.context {

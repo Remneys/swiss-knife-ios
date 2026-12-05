@@ -203,13 +203,18 @@ public struct StoreProduct: Sendable, Equatable {
     /// StoreKit's product type (`Product.type`), or what the backend says for
     /// a product StoreKit did not return.
     public let productType: StoreProductType
+    /// The locale the store formats this product's price in (StoreKit's
+    /// `priceFormatStyle.locale`, the storefront's), so a derived price such
+    /// as ``localizedPricePerMonth`` reads like ``displayPrice``.
+    public let priceLocale: Locale
 
-    /// Number formatter pre-configured for this product's currency. Recreating
-    /// it on demand is cheap; we surface it so consumers can format derived
-    /// values (per-month price, etc.) in the same currency / locale.
+    /// Number formatter for this product's currency in the storefront's
+    /// locale. Recreating it on demand is cheap; we surface it so consumers can
+    /// format derived values (per-month price, etc.) like ``displayPrice``.
     public var priceFormatter: NumberFormatter {
         let f = NumberFormatter()
         f.numberStyle = .currency
+        f.locale = priceLocale
         f.currencyCode = currencyCode
         return f
     }
@@ -225,7 +230,8 @@ public struct StoreProduct: Sendable, Equatable {
         introductoryDiscount: StoreProductDiscount?,
         discounts: [StoreProductDiscount],
         // Defaulted so code that builds a StoreProduct by hand keeps compiling.
-        productType: StoreProductType = .unknown
+        productType: StoreProductType = .unknown,
+        priceLocale: Locale = .current
     ) {
         self.productIdentifier = productIdentifier
         self.localizedTitle = localizedTitle
@@ -237,6 +243,77 @@ public struct StoreProduct: Sendable, Equatable {
         self.introductoryDiscount = introductoryDiscount
         self.discounts = discounts
         self.productType = productType
+        self.priceLocale = priceLocale
+    }
+}
+
+// MARK: - StoreProduct price per period
+
+/// RevenueCat's `pricePerWeek` / `pricePerMonth` / `pricePerYear`: the
+/// subscription's price spread over a week, month or year, rounded down to two
+/// decimals, with RevenueCat's constants (a month is 30 days when converting
+/// days, a year is 365 days, 12 months, 365/7 weeks). Nil for a product without
+/// a subscription period.
+public extension StoreProduct {
+
+    var pricePerWeek: Decimal? { pricePer(.week) }
+    var pricePerMonth: Decimal? { pricePer(.month) }
+    var pricePerYear: Decimal? { pricePer(.year) }
+
+    /// ``pricePerWeek`` formatted with ``priceFormatter``.
+    var localizedPricePerWeek: String? { formatted(pricePerWeek) }
+    /// ``pricePerMonth`` formatted with ``priceFormatter`` (an annual plan at
+    /// $39.99 gives "$3.33").
+    var localizedPricePerMonth: String? { formatted(pricePerMonth) }
+    /// ``pricePerYear`` formatted with ``priceFormatter``.
+    var localizedPricePerYear: String? { formatted(pricePerYear) }
+
+    private func pricePer(_ unit: SubscriptionPeriod.Unit) -> Decimal? {
+        guard let period = subscriptionPeriod, period.value > 0 else { return nil }
+        let periods = period.units(of: unit) * Decimal(period.value)
+        return (price as NSDecimalNumber)
+            .dividing(by: periods as NSDecimalNumber, withBehavior: Self.perPeriodRounding) as Decimal
+    }
+
+    private func formatted(_ amount: Decimal?) -> String? {
+        amount.flatMap { priceFormatter.string(from: $0 as NSDecimalNumber) }
+    }
+
+    private static let perPeriodRounding = NSDecimalNumberHandler(
+        roundingMode: .down,
+        scale: 2,
+        raiseOnExactness: false,
+        raiseOnOverflow: false,
+        raiseOnUnderflow: false,
+        raiseOnDivideByZero: false
+    )
+}
+
+extension SubscriptionPeriod {
+
+    /// How many `unit`s one of this period's units lasts.
+    func units(of target: Unit) -> Decimal {
+        let daysPerWeek: Decimal = 7
+        let daysPerMonth: Decimal = 30
+        let daysPerYear: Decimal = 365
+        let monthsPerYear: Decimal = 12
+        let weeksPerYear = daysPerYear / daysPerWeek
+        let weeksPerMonth = daysPerYear / monthsPerYear / daysPerWeek
+        switch (unit, target) {
+        case (.day, .day), (.week, .week), (.month, .month), (.year, .year): return 1
+        case (.day, .week): return 1 / daysPerWeek
+        case (.day, .month): return 1 / daysPerMonth
+        case (.day, .year): return 1 / daysPerYear
+        case (.week, .day): return daysPerWeek
+        case (.week, .month): return 1 / weeksPerMonth
+        case (.week, .year): return 1 / weeksPerYear
+        case (.month, .day): return daysPerMonth
+        case (.month, .week): return weeksPerMonth
+        case (.month, .year): return 1 / monthsPerYear
+        case (.year, .day): return daysPerYear
+        case (.year, .week): return weeksPerYear
+        case (.year, .month): return monthsPerYear
+        }
     }
 }
 

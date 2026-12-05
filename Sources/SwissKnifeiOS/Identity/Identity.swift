@@ -25,8 +25,10 @@
 //       - `reset()` rotates the in-memory state but keeps persistent
 //         storage (DeviceID stays). Matches what `SKAnalytics.reset()`
 //         does today — meant for "switch test user" UX.
-//       - `wipe()` clears Keychain DeviceID, drops entitlements cache,
-//         drops AttributesClient state. GDPR-delete / test-build cleanup.
+//       - `wipe()` runs the complete local reset of account deletion
+//         (`AccountDeletion.swift`): queues dropped, caches cleared,
+//         Keychain DeviceID rotated, entitlements re-keyed. GDPR-delete /
+//         test-build cleanup.
 //
 //   - **ATT prompt config (`autoPromptATT: Bool = true`) is parked for
 //     Wave 2.** Not in this module.
@@ -46,7 +48,7 @@ public extension SwissKnife {
         // MARK: Types
 
         /// Immutable snapshot of the current identity state.
-        public struct Snapshot: Equatable {
+        public struct Snapshot: Equatable, Sendable {
             public let anonymousId: String
             public let userId: String?
             public var isAnonymous: Bool { userId == nil }
@@ -188,6 +190,9 @@ public extension SwissKnife {
             // identity works, with no StoreKit observer anywhere.
             guard SwissKnife.isCoreConfigured else { throw PurchasesError.notConfigured }
             precondition(!userId.isEmpty, "logIn requires a non-empty userId")
+            // An account deletion in flight holds every identity change
+            // (spec §12.4): retry once it has finished.
+            if DeletionHold.isActive { throw DeletionError.pending() }
 
             // Join an identical login already in flight rather than starting a
             // second one that would only race the first. Both callers await the
@@ -293,6 +298,7 @@ public extension SwissKnife {
         public static func logOut() async throws {
             // Core gate — see `logIn(_:)`.
             guard SwissKnife.isCoreConfigured else { throw PurchasesError.notConfigured }
+            if DeletionHold.isActive { throw DeletionError.pending() }
             let previous = current
             // NOTE: this bumps even when already anonymous, and that is
             // deliberate. Skipping the bump looks like a free optimisation for
@@ -325,31 +331,45 @@ public extension SwissKnife {
         /// `SKAnalytics.reset()` semantics — use for "switch test user"
         /// UX where the host wants a fresh logical session without
         /// destroying the DeviceID continuity.
+        ///
+        /// Ignored (with a warning) while an account deletion is in flight.
         public static func reset() {
+            if DeletionHold.isActive {
+                SKLog.warn("Identity.reset() ignored: an account deletion is in flight.", category: "identity")
+                return
+            }
             let previous = current
             queue.sync {
                 _userId = nil
                 identityGeneration += 1
             }
-            EntitlementsService.shared.invalidate()
+            // Re-keyed, not only invalidated: `invalidate()` keeps the stored
+            // user id, so the next read was still for the user just reset.
+            EntitlementsService.shared.rekey(to: previous.anonymousId)
             SwissKnife.identityResetLocalState()
             notifyChange(previous: previous, current: current)
         }
 
-        /// Hard wipe: clears Keychain DeviceID, drops the entitlements
-        /// cache, drops AttributesClient state. Use for GDPR delete or
-        /// test-build cleanup. The next access regenerates DeviceID.
+        /// The complete local reset (spec §12.3): drops the queued telemetry,
+        /// crash reports, push events and pending attribute posts without
+        /// sending them; clears CustomerInfo, offerings, the synced-purchase
+        /// ledger and the cached campaign; rotates the Keychain DeviceID (the
+        /// install id) and the session; re-keys the entitlements cache to the
+        /// new anonymous id; keeps the attributes client configured; drops the
+        /// user id and notifies the observers. Use for GDPR delete or
+        /// test-build cleanup. Sends nothing about the old identity.
+        ///
+        /// Synchronous for the local part. Sends nothing to the server: the
+        /// store's unfinished purchases stay unfinished for their own paths
+        /// (only `resetAfterServerDeletion()` and an acknowledged
+        /// `deleteAccount()` post them under the new id with `restore: true`).
+        /// With `hostManagedReset` it stops after phase 1 (the queues dropped)
+        /// and the host finishes with `finishDeletion()`. Ignored (with a
+        /// warning) while a deletion request waits for the server's answer,
+        /// or while the deletion state cannot be read (before the first
+        /// unlock after a restart).
         public static func wipe() {
-            let previous = current
-            queue.sync {
-                _userId = nil
-                identityGeneration += 1
-            }
-            DeviceID.wipe()
-            EntitlementsService.shared.invalidate()
-            AttributesClient.shared.wipe()
-            SwissKnife.identityResetLocalState()
-            notifyChange(previous: previous, current: current)
+            AccountDeletion.shared.wipe()
         }
 
         /// Subscribe to identity changes. Returns an observation token; pass
@@ -387,6 +407,26 @@ public extension SwissKnife {
         /// syncs for its own user when it lands.
         internal static var _hasLogInInFlight: Bool {
             queue.sync { !inFlightLogIns.isEmpty }
+        }
+
+        /// Phase 3 of the complete local reset, identity part: the user id
+        /// goes and in-flight `logIn`s are superseded. Observers are notified
+        /// by `_didReset` once the reset is persisted. Returns the new
+        /// identity.
+        internal static func _applyReset() -> Snapshot {
+            queue.sync {
+                _userId = nil
+                identityGeneration += 1
+            }
+            SwissKnife.identityResetLocalState(notifyPush: false)
+            return current
+        }
+
+        /// The reset is persisted: re-register push under the new install id
+        /// and notify the observers.
+        internal static func _didReset(previous: Snapshot, current: Snapshot) {
+            SwissKnife.Notifications.identityChanged(loggedOut: true)
+            notifyChange(previous: previous, current: current)
         }
 
         /// Test seam — drop all in-memory state and observers, restore

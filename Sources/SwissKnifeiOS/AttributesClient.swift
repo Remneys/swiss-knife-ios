@@ -144,6 +144,31 @@ internal final class AttributesClient {
     private var serverURL: String?
     private var apiKey: String?
 
+    /// Bumped by `dropPending()`: a post enqueued, retrying or answered under
+    /// an older generation belongs to the identity the reset removed and is
+    /// dropped, never sent. Read at the setter's call time (under its own
+    /// lock), so a setter called before the reset carries the old one.
+    private let generationLock = NSLock()
+    private var generation = 0
+    private var currentGeneration: Int {
+        generationLock.lock(); defer { generationLock.unlock() }
+        return generation
+    }
+
+    /// Posts quiet mode held (an account deletion in flight): sent by
+    /// `releaseHeld()` when the deletion is refused, dropped by
+    /// `dropPending()` when it is acknowledged. Guarded by `queue`.
+    private var held: [HeldPost] = []
+    private static let maxHeld = 100
+
+    private struct HeldPost {
+        let payload: [String: Any]
+        let anonymousId: String?
+        let userId: String?
+        let attempt: Int
+        let generation: Int
+    }
+
     private init() {}
 
     /// Called once on `SwissKnife.configure` with the resolved (proxy) URL +
@@ -180,6 +205,7 @@ internal final class AttributesClient {
             self.transport = BackendHttpClientAttributesTransport()
             self.retryScheduler = GCDAttributesRetryScheduler()
             self.randomSource = { Double.random(in: -1.0...1.0) }
+            self.held = []
         }
     }
 
@@ -190,17 +216,42 @@ internal final class AttributesClient {
         queue.sync {}
     }
 
-    /// Drop in-memory configuration state. Called by `Identity.wipe()` for
-    /// GDPR-delete / test cleanup. Does NOT cancel in-flight retries —
-    /// those still consult the post-wipe (nil) config and short-circuit.
-    /// Distinct from `_resetForTesting`: it keeps the production
-    /// transport/scheduler in place.
-    internal func wipe() {
-        queue.sync {
-            self.serverURL = nil
-            self.apiKey = nil
+    /// Drop every pending attribute post of the identity being reset: queued
+    /// ones, retries waiting on their back-off, posts in flight (their answer
+    /// is ignored) and posts quiet mode held. None is sent. The client stays
+    /// configured, so the next setter is sent under the new identity. Called
+    /// by the complete local reset (`Identity.wipe()`, account deletion).
+    ///
+    /// It used to null the server URL and API key instead, which turned
+    /// attributes off until the app restarted.
+    internal func dropPending() {
+        generationLock.lock()
+        generation += 1
+        generationLock.unlock()
+        queue.sync { held.removeAll() }
+    }
+
+    /// Send the posts quiet mode held: the deletion was refused and the
+    /// identity is unchanged.
+    internal func releaseHeld() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let released = self.held
+            self.held.removeAll()
+            for post in released {
+                self.sendAttempt(
+                    payload: post.payload,
+                    anonymousId: post.anonymousId,
+                    userId: post.userId,
+                    attempt: post.attempt,
+                    generation: post.generation
+                )
+            }
         }
     }
+
+    /// Posts quiet mode holds (test introspection).
+    internal var _heldCountForTesting: Int { queue.sync { held.count } }
 
     // MARK: Public setter API (called by SwissKnife)
 
@@ -238,13 +289,15 @@ internal final class AttributesClient {
         anonymousId: String?,
         userId: String?
     ) {
+        let generation = currentGeneration
         queue.async { [weak self] in
             guard let self = self else { return }
             self.sendAttempt(
                 payload: payload,
                 anonymousId: anonymousId,
                 userId: userId,
-                attempt: 0
+                attempt: 0,
+                generation: generation
             )
         }
     }
@@ -253,8 +306,25 @@ internal final class AttributesClient {
         payload: [String: Any],
         anonymousId: String?,
         userId: String?,
-        attempt: Int
+        attempt: Int,
+        generation: Int
     ) {
+        // Belongs to an identity a reset removed: dropped, never sent.
+        guard generation == currentGeneration else { return }
+        // An account deletion is in flight (quiet mode): held, not sent and
+        // not retried. Sent if the deletion is refused, dropped if not.
+        if DeletionHold.isActive {
+            if held.count < Self.maxHeld {
+                held.append(HeldPost(
+                    payload: payload,
+                    anonymousId: anonymousId,
+                    userId: userId,
+                    attempt: attempt,
+                    generation: generation
+                ))
+            }
+            return
+        }
         guard let apiKey = self.apiKey, !apiKey.isEmpty else {
             os_log(
                 "AttributesClient: skipping setAttributes — SwissKnife.configure not called (instance %{public}@)",
@@ -315,7 +385,8 @@ internal final class AttributesClient {
                     payload: payload,
                     anonymousId: anonymousId,
                     userId: userId,
-                    attempt: attempt
+                    attempt: attempt,
+                    generation: generation
                 )
             }
         }
@@ -326,8 +397,24 @@ internal final class AttributesClient {
         payload: [String: Any],
         anonymousId: String,
         userId: String?,
-        attempt: Int
+        attempt: Int,
+        generation: Int
     ) {
+        guard generation == currentGeneration else { return }
+        // Held by a deletion that began while this post was on the wire:
+        // keep it with the other held posts instead of burning retries.
+        if case .failure(let error) = result, error.wasHeldBeforeSending, DeletionHold.isActive {
+            if held.count < Self.maxHeld {
+                held.append(HeldPost(
+                    payload: payload,
+                    anonymousId: anonymousId,
+                    userId: userId,
+                    attempt: attempt,
+                    generation: generation
+                ))
+            }
+            return
+        }
         switch result {
         case .success(let response):
             switch response.statusCode {
@@ -348,6 +435,7 @@ internal final class AttributesClient {
                     anonymousId: anonymousId,
                     userId: userId,
                     attempt: attempt,
+                    generation: generation,
                     retryAfter: response.retryAfterSeconds,
                     reason: "HTTP 429"
                 )
@@ -357,6 +445,7 @@ internal final class AttributesClient {
                     anonymousId: anonymousId,
                     userId: userId,
                     attempt: attempt,
+                    generation: generation,
                     retryAfter: response.retryAfterSeconds,
                     reason: "HTTP \(response.statusCode)"
                 )
@@ -367,6 +456,7 @@ internal final class AttributesClient {
                 anonymousId: anonymousId,
                 userId: userId,
                 attempt: attempt,
+                generation: generation,
                 retryAfter: nil,
                 reason: "transport error: \(error.localizedDescription)"
             )
@@ -378,6 +468,7 @@ internal final class AttributesClient {
         anonymousId: String,
         userId: String?,
         attempt: Int,
+        generation: Int,
         retryAfter: TimeInterval?,
         reason: String
     ) {
@@ -410,7 +501,8 @@ internal final class AttributesClient {
                 payload: payload,
                 anonymousId: anonymousId,
                 userId: userId,
-                attempt: nextAttempt
+                attempt: nextAttempt,
+                generation: generation
             )
         }
     }

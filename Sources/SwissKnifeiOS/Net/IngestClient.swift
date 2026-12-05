@@ -90,6 +90,7 @@
 //     is bounded by `maxAmbiguousAttempts`, after which the batch is
 //     dead-lettered rather than retried forever.
 
+import CoreFoundation
 import Foundation
 import os.log
 
@@ -269,8 +270,10 @@ private struct AnyDecodableLeaf: Codable, @unchecked Sendable {
         switch value {
         case is NSNull:
             try container.encodeNil()
-        case let v as Bool:
-            try container.encode(v)
+        // JSONSerialization bridges both booleans and numeric 0/1 to NSNumber.
+        // A Swift `as Bool` cast also accepts those numbers on Apple platforms.
+        case let number as NSNumber where CFGetTypeID(number) == CFBooleanGetTypeID():
+            try container.encode(number.boolValue)
         case let v as Int:
             try container.encode(v)
         case let v as Int64:
@@ -806,6 +809,13 @@ internal final class IngestClient: @unchecked Sendable {
         // failure, so nothing arms the backoff window.
         if let request = http.networkRequest(method: "POST", path: path),
            !NetworkGate.allows(request) {
+            return IngestResult(queued: 0, errors: [])
+        }
+        // An account deletion is in flight (quiet mode, spec §12.4): held,
+        // not sent and not dropped. A refused deletion sends it afterwards
+        // (`NetworkGate.resumeQueuedWork`); an acknowledged one drops it with
+        // the reset. Nothing arms the backoff window.
+        if DeletionHold.holds(path: path) {
             return IngestResult(queued: 0, errors: [])
         }
         var aggregateQueued = 0

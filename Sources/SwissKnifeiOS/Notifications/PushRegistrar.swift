@@ -102,7 +102,13 @@ internal final class PushRegistrar: @unchecked Sendable {
     }
 
     private let defaults: UserDefaults
-    private let transport: PushTransport
+    private var _transport: PushTransport
+    private let transportLock = NSLock()
+    /// Where upserts go. Tests swap the shared registrar's.
+    var transport: PushTransport {
+        get { transportLock.lock(); defer { transportLock.unlock() }; return _transport }
+        set { transportLock.lock(); _transport = newValue; transportLock.unlock() }
+    }
     private let lock = NSLock()
     private var inFlight = false
     private var dirty = false
@@ -115,7 +121,7 @@ internal final class PushRegistrar: @unchecked Sendable {
 
     init(defaults: UserDefaults = .standard, transport: PushTransport = BackendPushTransport()) {
         self.defaults = defaults
-        self.transport = transport
+        self._transport = transport
     }
 
     var token: String? {
@@ -281,6 +287,15 @@ internal final class PushEventQueue: @unchecked Sendable {
         try? store.append(item)
         if autoFlush { Task { await self.flush() } }
     }
+
+    /// Drop every queued event without sending it (the complete local
+    /// reset: they belong to the identity that went).
+    func dropAll() {
+        _ = try? store.removeAll { _ in true }
+    }
+
+    /// Events queued (test introspection).
+    var queuedCount: Int { (try? store.count()) ?? 0 }
 
     private func beginFlush() -> Bool {
         lock.lock(); defer { lock.unlock() }

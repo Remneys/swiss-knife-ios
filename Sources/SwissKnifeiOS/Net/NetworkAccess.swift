@@ -71,7 +71,8 @@ extension SwissKnife {
             case entitlements
             /// Offerings read (`/api/sdk/offerings`).
             case offerings
-            /// `Identity.logIn` (`/api/sdk/users/identify`).
+            /// `Identity.logIn` (`/api/sdk/users/identify`) and account
+            /// deletion (`/api/sdk/users/delete`).
             case identity
             /// Subscriber attributes (`/api/sdk/users/attributes`).
             case attributes
@@ -265,6 +266,7 @@ internal enum NetworkGate {
         if path.contains("/api/sdk/entitlements") { return .entitlements }
         if path.contains("/api/sdk/offerings") { return .offerings }
         if path.contains("/api/sdk/users/identify") { return .identity }
+        if path.contains("/api/sdk/users/delete") { return .identity }
         if path.contains("/api/sdk/users/attributes") { return .attributes }
         if path.contains("/api/sdk/attribution") { return .attribution }
         if path.contains("/api/sdk/push/") { return .push }

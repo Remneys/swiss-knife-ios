@@ -93,6 +93,32 @@ internal final class AttributionState {
 
     /// Test seam — wipe both the in-memory snapshot and the file. Also
     /// used by `Attribution._resetForTesting()` between tests.
+    /// Forget the resolved campaign but keep the record that the install was
+    /// registered (the complete local reset: the campaign described the
+    /// identity that went; the install is not sent again).
+    func clearCampaign() {
+        queue.sync {
+            if !loadedFromDisk {
+                loadedFromDisk = true
+                snapshot = readFromDiskLocked()
+            }
+            guard let current = snapshot, current.campaignId != nil else { return }
+            let cleared = SwissKnife.Attribution.ResolvedAttribution(
+                method: current.method,
+                campaignId: nil,
+                resolvedAt: current.resolvedAt
+            )
+            snapshot = cleared
+            do { try writeToDiskLocked(cleared) }
+            catch {
+                SKLog.error(
+                    "AttributionState: failed to persist the cleared attribution: \(error)",
+                    category: "attribution"
+                )
+            }
+        }
+    }
+
     func wipe() {
         queue.sync {
             snapshot = nil

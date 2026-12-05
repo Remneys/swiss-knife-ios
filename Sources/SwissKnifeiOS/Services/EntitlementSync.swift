@@ -118,6 +118,14 @@ internal final class SyncedTransactionLedger: @unchecked Sendable {
         return entriesLocked().count
     }
 
+    /// Forget every fingerprint (the complete local reset: the identities
+    /// they were for are gone).
+    func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        loaded = []
+        defaults.removeObject(forKey: Self.defaultsKey)
+    }
+
     private func entriesLocked() -> [String] {
         if let loaded { return loaded }
         let stored = defaults.stringArray(forKey: Self.defaultsKey) ?? []

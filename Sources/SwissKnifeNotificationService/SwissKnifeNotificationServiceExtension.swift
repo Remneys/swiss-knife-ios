@@ -12,11 +12,20 @@
 //   final class NotificationService: SwissKnifeNotificationServiceExtension {
 //       // OPTIONAL — enables `received` tracking from the extension:
 //       override var trackingConfiguration: TrackingConfiguration? {
-//           .init(apiKey: "sk_live_...", baseURL: URL(string: "https://api.swiss-knife.dev")!)
+//           .init(apiKey: "sk_live_...", baseURL: URL(string: "https://api.swiss-knife.dev")!,
+//                 appGroupIdentifier: "<your App Group id>")
 //       }
 //   }
 //
 // It downloads `sk.img` and attaches it, inside the OS time budget.
+//
+// Account deletion: while the app's deletion holds the device in quiet mode
+// (nothing but the deletion request may leave it), no `received` report is
+// sent. The extension learns that from a flag the app writes into the App
+// Group named both here (`appGroupIdentifier`) and in the app
+// (`SwissKnife.Notifications.appGroupIdentifier`). Without a shared group the
+// extension cannot see the app's state: apps that offer account deletion and
+// track `received` from the extension should set one.
 
 import Foundation
 import UserNotifications
@@ -26,9 +35,14 @@ open class SwissKnifeNotificationServiceExtension: UNNotificationServiceExtensio
     public struct TrackingConfiguration: Sendable {
         public let apiKey: String
         public let baseURL: URL
-        public init(apiKey: String, baseURL: URL) {
+        /// The App Group shared with the app, where the app's SDK flags an
+        /// account deletion in flight (`SwissKnife.Notifications.appGroupIdentifier`):
+        /// no `received` report is sent while it is set.
+        public let appGroupIdentifier: String?
+        public init(apiKey: String, baseURL: URL, appGroupIdentifier: String? = nil) {
             self.apiKey = apiKey
             self.baseURL = baseURL
+            self.appGroupIdentifier = appGroupIdentifier
         }
     }
 
@@ -66,7 +80,7 @@ open class SwissKnifeNotificationServiceExtension: UNNotificationServiceExtensio
                 return await SKImageAttachment.download(img, timeout: self.imageTimeout)
             }()
             async let tracked: Void = {
-                if let cfg = self.trackingConfiguration {
+                if let cfg = self.trackingConfiguration, SKReceivedReporter.mayReport(config: cfg) {
                     await SKReceivedReporter.report(meta, config: cfg)
                 }
             }()
@@ -151,7 +165,26 @@ internal enum SKImageAttachment {
 
 // MARK: - `received` reporting
 
+/// The app's quiet-mode flag (account deletion in flight), as the app's SDK
+/// writes it into the shared App Group. Same key as `DeletionQuietFlag` in
+/// `SwissKnifeiOS`.
+internal enum SKDeletionQuietFlag {
+    static let key = "com.swissknife.deletion.quiet"
+
+    static func isQuiet(appGroupIdentifier: String?) -> Bool {
+        guard let group = appGroupIdentifier, !group.isEmpty,
+              let defaults = UserDefaults(suiteName: group)
+        else { return false }
+        return defaults.bool(forKey: key)
+    }
+}
+
 internal enum SKReceivedReporter {
+    /// Not while the app's account deletion holds the device in quiet mode.
+    static func mayReport(config: SwissKnifeNotificationServiceExtension.TrackingConfiguration) -> Bool {
+        !SKDeletionQuietFlag.isQuiet(appGroupIdentifier: config.appGroupIdentifier)
+    }
+
     static func body(_ meta: SKPushMeta, now: Date = Date()) -> Data? {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

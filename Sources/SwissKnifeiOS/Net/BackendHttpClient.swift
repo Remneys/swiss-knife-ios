@@ -360,19 +360,50 @@ internal final class BackendHttpClient: @unchecked Sendable {
     /// POST raw `Data` (already serialized) and return raw response body.
     /// Used by `IngestClient` which builds the envelope itself, and by the
     /// validate POST with `budget: .idempotentWrite`.
+    ///
+    /// `readsCodedErrors` opts this one call in to reading a non-2xx body
+    /// (see `postResponse`).
     func postRaw(
         path: String,
         body: Data,
         maxRetries: Int = 3,
-        budget: CallBudget = .standard
+        budget: CallBudget = .standard,
+        readsCodedErrors: Bool = false
     ) async throws -> Data {
         let request = try makeRequest(method: "POST", path: path, query: [], body: body, budget: budget)
         let response = try await performWithDeadline(
             request: request,
             maxRetries: maxRetries,
-            deadline: budget == .idempotentWrite ? writeDeadline : operationDeadline
+            deadline: budget == .idempotentWrite ? writeDeadline : operationDeadline,
+            readsCodedErrors: readsCodedErrors
         )
         return response.body
+    }
+
+    /// POST raw `Data` with extra `headers` and return the whole response
+    /// (status, body, `Retry-After`): the account deletion request, which
+    /// branches on 200 vs 202 and carries an `Idempotency-Key`.
+    ///
+    /// `readsCodedErrors` opts the call in to reading a non-2xx body: it then
+    /// throws `BackendCodedError` (`{ code | error_code, retryable,
+    /// deletion_id }`, allow-listed codes only) instead of
+    /// `backendRejected` / `backendUnavailable`. A 5xx that carries a
+    /// `deletion_id` is final for the call: it is never retried and never
+    /// opens the client-wide backoff window, because the deletion's
+    /// tombstones have committed (spec §11.8).
+    func postResponse(
+        path: String,
+        body: Data,
+        headers: [String: String] = [:],
+        maxRetries: Int = 3,
+        readsCodedErrors: Bool = false
+    ) async throws -> BackendHttpResponse {
+        let request = try makeRequest(method: "POST", path: path, query: [], body: body, headers: headers)
+        return try await performWithDeadline(
+            request: request,
+            maxRetries: maxRetries,
+            readsCodedErrors: readsCodedErrors
+        )
     }
 
     // MARK: - Request construction
@@ -386,6 +417,7 @@ internal final class BackendHttpClient: @unchecked Sendable {
         path: String,
         query: [(String, String)],
         body: Data?,
+        headers: [String: String] = [:],
         budget: CallBudget = .standard
     ) throws -> URLRequest {
         let config = configResolver()
@@ -400,6 +432,9 @@ internal final class BackendHttpClient: @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         if let body = body {
             request.httpBody = body
         }
@@ -422,15 +457,24 @@ internal final class BackendHttpClient: @unchecked Sendable {
     private func performWithDeadline(
         request: URLRequest,
         maxRetries: Int,
-        deadline: TimeInterval? = nil
+        deadline: TimeInterval? = nil,
+        readsCodedErrors: Bool = false
     ) async throws -> BackendHttpResponse {
         let deadline = deadline ?? operationDeadline
         guard deadline > 0 else {
-            return try await performWithRetries(request: request, maxRetries: maxRetries)
+            return try await performWithRetries(
+                request: request,
+                maxRetries: maxRetries,
+                readsCodedErrors: readsCodedErrors
+            )
         }
         return try await withThrowingTaskGroup(of: BackendHttpResponse.self) { group in
             group.addTask { [self] in
-                try await performWithRetries(request: request, maxRetries: maxRetries)
+                try await performWithRetries(
+                    request: request,
+                    maxRetries: maxRetries,
+                    readsCodedErrors: readsCodedErrors
+                )
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
@@ -460,7 +504,8 @@ internal final class BackendHttpClient: @unchecked Sendable {
     /// out. Never call this directly from a public path.
     private func performWithRetries(
         request: URLRequest,
-        maxRetries: Int
+        maxRetries: Int,
+        readsCodedErrors: Bool = false
     ) async throws -> BackendHttpResponse {
         var attempt = 0
         var lastError: Error?
@@ -490,6 +535,20 @@ internal final class BackendHttpClient: @unchecked Sendable {
                         retryAfter: response.retryAfterSeconds
                     )
                 }
+                // An opted-in call reads the body before it decides. A 5xx
+                // carrying a deletion id is the deletion's final answer for
+                // this call (its tombstones committed): not retried, and not
+                // a sign of an overloaded backend, so the gate stays as is.
+                let coded: BackendCodedError? = readsCodedErrors
+                    ? BackendCodedError.parse(
+                        statusCode: response.statusCode,
+                        body: response.body,
+                        retryAfter: response.retryAfterSeconds
+                    )
+                    : nil
+                if let coded, response.statusCode >= 500, coded.deletionId != nil {
+                    throw coded
+                }
                 if response.statusCode == 429 || response.statusCode >= 500 {
                     // Client-wide, and BEFORE the retry decision: the
                     // server's "not yet" outlives this request whether or
@@ -500,6 +559,7 @@ internal final class BackendHttpClient: @unchecked Sendable {
                         attempt += 1
                         continue
                     }
+                    if let coded { throw coded }
                     let msg = Self.extractMessage(from: response.body)
                     throw PurchasesError.backendUnavailable(
                         statusCode: response.statusCode,
@@ -507,12 +567,19 @@ internal final class BackendHttpClient: @unchecked Sendable {
                     )
                 }
                 // 4xx (other than 429) — terminal.
+                if let coded { throw coded }
                 let msg = Self.extractMessage(from: response.body)
                 throw PurchasesError.backendRejected(
                     statusCode: response.statusCode,
                     message: msg
                 )
             } catch let error as PurchasesError {
+                throw error
+            } catch let error as BackendCodedError {
+                throw error
+            } catch let error as SwissKnife.Identity.DeletionError {
+                // Held by a deletion in flight: never sent, so nothing to
+                // retry and nothing for the backoff window.
                 throw error
             } catch {
                 // Network-level error (DNS, TLS, timeout) — retry. No
@@ -541,6 +608,21 @@ internal final class BackendHttpClient: @unchecked Sendable {
     private func performObserved(request: URLRequest) async throws -> BackendHttpResponse {
         let described = NetworkGate.describe(request)
         let requestBytes = request.httpBody?.count ?? 0
+        // Quiet mode (an account deletion in flight, spec §12.4): nothing but
+        // the deletion request leaves the device. Held, not sent: the caller
+        // keeps what it would have sent, and either sends it after a refusal
+        // or drops it with the reset.
+        if DeletionHold.holds(path: described.path) {
+            NetworkGate.report(
+                described,
+                requestBytes: 0,
+                responseBytes: 0,
+                statusCode: nil,
+                startedAt: Date(),
+                outcome: .blocked
+            )
+            throw DeletionHold.heldError
+        }
         guard NetworkGate.allows(described) else {
             NetworkGate.report(
                 described,

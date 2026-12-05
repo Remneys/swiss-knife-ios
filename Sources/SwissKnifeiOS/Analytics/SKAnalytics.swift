@@ -422,6 +422,22 @@ public final class SKAnalytics {
         }
     }
 
+    /// The complete local reset: everything `reset()` clears, and the device
+    /// id becomes `deviceId` (the rotated Keychain DeviceID), not a
+    /// process-local one, so events after the reset carry the new install.
+    internal func resetForNewIdentity(deviceId newDeviceId: String) {
+        let newSessionId = Int64(Date().timeIntervalSince1970 * 1000)
+        queue.sync { [self] in
+            userId = nil
+            deviceId = newDeviceId
+            userProperties = [:]
+            groups = [:]
+            superProperties = [:]
+            timedEvents = [:]
+            sessionId = newSessionId
+        }
+    }
+
     // MARK: Groups (Amplitude-compatible)
 
     public func setGroup(groupType: String, groupName: String) {

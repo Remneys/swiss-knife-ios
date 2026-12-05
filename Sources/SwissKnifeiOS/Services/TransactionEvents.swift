@@ -176,6 +176,9 @@ internal struct TransactionFacts: Sendable, Equatable {
     var quantity: Int = 1
     /// `Transaction.reason == .renewal`.
     var isRenewal: Bool = false
+    /// `Transaction.productType == .consumable`: finishing it consumes it
+    /// (it never comes back in `currentEntitlements` or a Restore).
+    var isConsumable: Bool = false
 
     /// The kind a `Transaction.updates` delivery reports.
     var updateKind: SwissKnife.TransactionEvent.Kind {
@@ -303,7 +306,8 @@ extension TransactionFacts {
             environment: TransactionFacts.environment(environment),
             appAccountToken: transaction.appAccountToken,
             quantity: transaction.purchasedQuantity,
-            isRenewal: isRenewal
+            isRenewal: isRenewal,
+            isConsumable: transaction.productType == .consumable
         )
     }
 }

@@ -46,18 +46,22 @@ internal enum DeviceID {
     // and Keychain access with a serial lock for correctness under concurrent
     // first-access from multiple threads.
     private static var cache: [String: String] = [:]
+    // Headless runs start with a supplied ID. A deliberate account reset must
+    // still give subsequent events a new install ID without opening Keychain.
+    private static var rotatedInjectedID: String?
     private static let lock = NSLock()
 
-    /// Environment variable that supplies the device ID outright, bypassing
+    /// Environment variable that seeds the process with a device ID, bypassing
     /// the Keychain entirely.
     ///
-    /// Exists for ONE caller: `SKCrashProbe`, the headless helper the live
-    /// crash tests spawn. A bare command-line binary has no code-signed
-    /// keychain identity, so `SecItemAdd` does not fail — it asks securityd to
-    /// prompt, and a prompt nobody can answer blocks the process forever. That
-    /// hung roughly three probe launches in five and papered the developer's
-    /// screen with keychain dialogs, all of it downstream of a device ID the
-    /// probe never actually needed to persist.
+    /// Exists for headless test runs on a Mac: `SKCrashProbe`, the helper the
+    /// live crash tests spawn, and `swift test` itself (see Tests/README.md;
+    /// the Keychain suites skip when it is set). A bare command-line binary
+    /// has no code-signed keychain identity, so `SecItemAdd` does not fail —
+    /// it asks securityd to prompt, and a prompt nobody can answer blocks the
+    /// process forever. That hung roughly three probe launches in five and
+    /// papered the developer's screen with keychain dialogs, all of it
+    /// downstream of a device ID the probe never actually needed to persist.
     ///
     /// Only ever read here, and only when the variable is present, so an app —
     /// which never sets it — keeps the Keychain-backed path unchanged. It is
@@ -68,11 +72,18 @@ internal enum DeviceID {
     /// Production entry point. Returns the persistent device ID, generating
     /// and storing one on first run.
     static func get() -> String {
-        if let injected = ProcessInfo.processInfo.environment[overrideEnvVar],
-           !injected.isEmpty {
-            return injected
+        if let injected {
+            lock.lock()
+            defer { lock.unlock() }
+            return rotatedInjectedID ?? injected
         }
         return get(service: productionService, account: defaultAccount)
+    }
+
+    /// The `overrideEnvVar` value, when it is set and not empty. Tests read
+    /// it to keep out of the Keychain too.
+    static var injected: String? {
+        ProcessInfo.processInfo.environment[overrideEnvVar].flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// Test-friendly overload — allows passing a unique service per test so
@@ -118,8 +129,38 @@ internal enum DeviceID {
     /// test-build cleanup. The next `get()` generates and persists a
     /// fresh UUID. Production code other than `Identity.wipe()` must not
     /// call this — a fresh DeviceID breaks analytics continuity.
+    /// With `overrideEnvVar` set the Keychain is not touched here either.
     static func wipe() {
+        guard injected == nil else { return }
         wipe(service: productionService, account: defaultAccount)
+    }
+
+    /// Replace the DeviceID with a fresh UUID, written to the Keychain
+    /// synchronously before this returns, and return it. The complete local
+    /// reset (`Identity.wipe()`, account deletion) rotates the install id with
+    /// it: a process killed right after still comes back with the new id,
+    /// never the deleted one.
+    @discardableResult
+    static func rotate() -> String {
+        if injected != nil {
+            lock.lock()
+            defer { lock.unlock() }
+            let fresh = UUID().uuidString
+            rotatedInjectedID = fresh
+            return fresh
+        }
+        return rotate(service: productionService, account: defaultAccount)
+    }
+
+    /// Test-friendly overload — rotates the entry for a specific service.
+    @discardableResult
+    static func rotate(service: String, account: String = defaultAccount) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let fresh = UUID().uuidString
+        writeToKeychain(service: service, account: account, value: fresh)
+        cache["\(service)::\(account)"] = fresh
+        return fresh
     }
 
     /// Test-friendly overload — wipes the entry for a specific service.

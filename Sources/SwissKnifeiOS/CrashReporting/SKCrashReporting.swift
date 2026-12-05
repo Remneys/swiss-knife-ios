@@ -251,6 +251,14 @@ public final class SKErrorScope {
         defer { lock.unlock() }
         state.user = user
     }
+
+    /// Everything of the identity a deletion reset removed: tags, extras,
+    /// the explicit user and the cached identity user id.
+    internal func clearForDeletion() {
+        lock.lock()
+        defer { lock.unlock() }
+        state = Snapshot()
+    }
 }
 
 // MARK: - Ring Buffer
@@ -512,6 +520,9 @@ struct SKPersistedCrashContext: Codable {
     var user: SKUser?
     var environment: String?
     var release: String?
+    /// `Configuration.dist` when the host set one; `nil` leaves the report's
+    /// own CFBundleVersion.
+    var dist: String?
     var sessionId: String?
     var sessionStartedAt: Date?
     var sessionErrorCount: Int?
@@ -532,6 +543,9 @@ public final class SKCrashReporting {
         public var serverURL: String
         public var environment: String
         public var release: String?
+        /// Build number stamped on every event as `dist`, the build its
+        /// dSYMs are uploaded under. `nil` means the app's CFBundleVersion.
+        public var dist: String?
         public var maxBreadcrumbs: Int
         public var enableAutoSessionTracking: Bool
         /// Called with every error event before it is queued: captured
@@ -560,6 +574,7 @@ public final class SKCrashReporting {
             serverURL: String = "",
             environment: String = "production",
             release: String? = nil,
+            dist: String? = nil,
             maxBreadcrumbs: Int = 100,
             enableAutoSessionTracking: Bool = true,
             beforeSend: ((SKErrorEvent) -> SKErrorEvent?)? = nil,
@@ -572,6 +587,7 @@ public final class SKCrashReporting {
             self.serverURL = serverURL
             self.environment = environment
             self.release = release
+            self.dist = dist
             self.maxBreadcrumbs = maxBreadcrumbs
             self.enableAutoSessionTracking = enableAutoSessionTracking
             self.beforeSend = beforeSend
@@ -940,6 +956,23 @@ public final class SKCrashReporting {
         queue.sync { SKCrashReporting.removeCrashFiles() }
     }
 
+    /// The complete local reset of an account deletion (spec §12.3): forget
+    /// the old identity's breadcrumbs, tags, extras and explicit user (the
+    /// `setUser` override), and delete the crash context file written from
+    /// them, so no later report or recovered crash carries any of it. On the
+    /// reporter's queue, behind any breadcrumb or persist already queued, so
+    /// none of them writes the old state back after it. Works whether or not
+    /// reporting was started; crash capture and the configuration stay.
+    internal func dropStateForDeletion() {
+        queue.sync {
+            breadcrumbs.clear()
+            breadcrumbsSinceLastPersist = 0
+            scope.clearForDeletion()
+            sessionErrorCount = 0
+            SKCrashReporting.removeCrashFiles()
+        }
+    }
+
     private static func removeCrashFiles() {
         for url in [legacyPendingCrashURL, legacySignalMarkerURL, legacyBacktraceURL, persistedContextURL] {
             try? FileManager.default.removeItem(at: url)
@@ -968,6 +1001,9 @@ public final class SKCrashReporting {
 
     // MARK: - Public API
 
+    // Out of line, like `currentStackFrames`: the stack's first two frames
+    // are then exactly these two, and are dropped.
+    @inline(never)
     @discardableResult
     public func captureError(_ error: Error, tags: [String: String]? = nil) -> String {
         sessionErrorCount += 1
@@ -1046,25 +1082,29 @@ public final class SKCrashReporting {
         var e = event
         if e.environment == nil { e.environment = configuration?.environment }
         if e.release == nil { e.release = configuration?.release }
+        if e.dist == nil { e.dist = resolvedDist }
         applyDeviceContext(to: &e)
         applyScope(to: &e)
         guard let finalEvent = applyBeforeSendHook(e) else { return }
         sendEvent(finalEvent)
     }
 
-    /// Flush all pending operations (queued error/message events).
+    /// Send everything captured so far (`captureError`, `captureException`,
+    /// `captureMessage`, `captureEvent`, feedback, recovered crashes) to
+    /// `/ingest` now, instead of on the next batch or lifecycle trigger;
+    /// `completion` runs on the reporter's queue afterwards.
     ///
-    /// Post-IngestClient migration, this delegates to
-    /// `IngestClient.flushBestEffort()` — items captured via `captureError`,
-    /// `captureException`, etc. are already on the IngestClient queue by
-    /// the time this is called, so a successful flush sends them to
-    /// `/ingest` immediately rather than waiting for the 30s timer.
+    /// Those captures hand their event to IngestClient from a block on the
+    /// reporter's serial `queue`, so the drain starts from a block on that
+    /// queue too: every event captured before this call is then on the
+    /// ingest queue when the drain reads it.
     public func flush(completion: (() -> Void)? = nil) {
-        let ingest = self.ingest
-        Task { [weak self] in
-            await ingest.flushBestEffort()
-            self?.queue.async {
-                completion?()
+        queue.async { [weak self] in
+            guard let self else { completion?(); return }
+            let ingest = self.ingest
+            Task {
+                await ingest.flushBestEffort()
+                self.queue.async { completion?() }
             }
         }
     }
@@ -1171,10 +1211,16 @@ public final class SKCrashReporting {
     /// hook uses a non-blocking scope snapshot instead.
     private var effectiveUser: SKUser? { scope.snapshot().effectiveUser }
 
+    /// `Configuration.dist`, else the app's CFBundleVersion.
+    private var resolvedDist: String? {
+        configuration?.dist ?? (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)
+    }
+
     private func buildEvent(level: SKErrorLevel) -> SKErrorEvent {
         var event = SKErrorEvent(level: level)
         event.environment = configuration?.environment
         event.release = configuration?.release
+        event.dist = resolvedDist
         event.tags = scope.tags.isEmpty ? nil : scope.tags
         event.extra = scope.extra.isEmpty ? nil : scope.extra
         // Ordinary-thread path — pull the live identity before resolving, so
@@ -1285,6 +1331,7 @@ public final class SKCrashReporting {
             user: scopeSnapshot.effectiveUser,
             environment: configuration?.environment,
             release: configuration?.release,
+            dist: configuration?.dist,
             sessionId: session.id,
             sessionStartedAt: session.startedAt,
             sessionErrorCount: sessionErrorCount,
@@ -2027,9 +2074,19 @@ public final class SKCrashReporting {
 
     // MARK: - Helpers
 
+    /// The caller's stack, without the SDK's own frames: this function and
+    /// `captureError`, both kept out of line so they are exactly frames 0
+    /// and 1 (NSThread leaves itself out). Counted, not matched by image:
+    /// a statically linked SDK shares the app's image.
+    @inline(never)
     private func currentStackFrames() -> [SKStackFrame] {
-        let symbols = Thread.callStackSymbols
-        let addresses = Thread.callStackReturnAddresses
+        let sdkFrames = 2
+        var symbols = Thread.callStackSymbols
+        var addresses = Thread.callStackReturnAddresses
+        if symbols.count > sdkFrames, addresses.count > sdkFrames {
+            symbols.removeFirst(sdkFrames)
+            addresses.removeFirst(sdkFrames)
+        }
         return parseCallStackSymbols(symbols, returnAddresses: addresses.map { $0.intValue })
     }
 
@@ -2107,7 +2164,7 @@ public final class SKCrashReporting {
 
             return SKStackFrame(
                 filename: nil,
-                function: functionName,
+                function: SKCrashReporting.symbolLineFunction(functionName, imageName: imageName),
                 module: imageName,
                 lineno: nil,
                 colno: nil,
@@ -2115,6 +2172,18 @@ public final class SKCrashReporting {
                 inApp: isInApp
             )
         }
+    }
+
+    /// A symbol line's function name worth sending. With no symbol for the
+    /// address (a stripped image) `backtrace_symbols` prints a placeholder in
+    /// its place: the image's own name ("MyApp + 2540"), or an address
+    /// ("0x0 + 4373123524") when not even the image is known. Those, and the
+    /// placeholders KSCrash reports drop too (`_mh_execute_header`,
+    /// `<redacted>`), would group and title every frame of a store build as
+    /// the app's name; `nil` leaves the frame to the server's dSYM lookup.
+    internal static func symbolLineFunction(_ name: String, imageName: String) -> String? {
+        guard name != imageName, !name.hasPrefix("0x") else { return nil }
+        return KSCrashReportConverter.symbolName(name)
     }
 
     private func mergeTags(_ base: [String: String], _ override: [String: String]) -> [String: String] {

@@ -13,13 +13,13 @@ it: `@app-swiss-knife/react-native-sdk` on npm carries the same sources.
 
 In Xcode: File > Add Package Dependencies, enter
 `https://github.com/Remneys/swiss-knife-ios` and choose "Up to Next Major Version" from
-`0.8.1`. Add the `SwissKnifeiOS` library to your app target.
+`0.9.0`. Add the `SwissKnifeiOS` library to your app target.
 
 In a `Package.swift`:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/Remneys/swiss-knife-ios", from: "0.8.1"),
+  .package(url: "https://github.com/Remneys/swiss-knife-ios", from: "0.9.0"),
 ],
 targets: [
   .target(
@@ -30,7 +30,7 @@ targets: [
 ```
 
 Requires iOS 15 or newer and Swift 5.9 (Xcode 15) or newer. Releases are tagged
-with their version (`0.8.1`, no "v").
+with their version (`0.9.0`, no "v").
 
 ## Install with CocoaPods
 
@@ -41,12 +41,12 @@ platform :ios, "15.0"
 use_frameworks!
 
 target "YourApp" do
-  pod "SwissKnifeiOS", :git => "https://github.com/Remneys/swiss-knife-ios.git", :tag => "0.8.1"
+  pod "SwissKnifeiOS", :git => "https://github.com/Remneys/swiss-knife-ios.git", :tag => "0.9.0"
 end
 
 # Only for a Notification Service Extension (see Rich push notifications):
 target "YourNotificationService" do
-  pod "SwissKnifeNotificationService", :git => "https://github.com/Remneys/swiss-knife-ios.git", :tag => "0.8.1"
+  pod "SwissKnifeNotificationService", :git => "https://github.com/Remneys/swiss-knife-ios.git", :tag => "0.9.0"
 end
 ```
 

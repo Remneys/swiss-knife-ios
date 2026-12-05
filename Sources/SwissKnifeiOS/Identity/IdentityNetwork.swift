@@ -56,10 +56,22 @@ internal final class BackendHttpClientIdentityNetwork: IdentityNetwork {
             "user_id": userId,
         ]
         let data = try JSONSerialization.data(withJSONObject: body, options: [])
-        let respData = try await http.postRaw(
-            path: "/api/sdk/users/identify",
-            body: data
-        )
+        let respData: Data
+        do {
+            // Opted in to reading the error body: a deleted target answers
+            // 410 `subject_deleted` in identify's `{ error, code, retryable }`
+            // dialect. Every other answer throws what it always did.
+            respData = try await http.postRaw(
+                path: "/api/sdk/users/identify",
+                body: data,
+                readsCodedErrors: true
+            )
+        } catch let coded as BackendCodedError {
+            if coded.statusCode == 410, coded.code == SwissKnife.Identity.DeletionError.subjectDeletedCode {
+                throw SwissKnife.Identity.DeletionError.subjectDeleted(message: coded.message)
+            }
+            throw coded.legacyError
+        }
         // The backend's identify route currently returns `{ user: {...} }`
         // with no explicit `created` flag — expose `created=false` as the
         // conservative default. Consumers branch on the more reliable
@@ -68,3 +80,77 @@ internal final class BackendHttpClientIdentityNetwork: IdentityNetwork {
     }
 }
 
+
+// MARK: - Account deletion (Door A)
+
+/// One answer to `POST /api/sdk/users/delete`, success or error.
+internal struct DeletionWireAnswer: Sendable, Equatable {
+    let statusCode: Int
+    /// `deleted` / `in_progress` (2xx), else the error `code`, if any.
+    let status: String?
+    let code: String?
+    /// UUID-shaped only.
+    let deletionId: String?
+    let background: String?
+    let retryAfter: TimeInterval?
+    let message: String?
+}
+
+/// Network seam for the deletion request and its replays. Production:
+/// `BackendHttpClientDeletionNetwork`; tests inject one over a scripted
+/// transport.
+internal protocol DeletionNetwork: Sendable {
+    /// POST `{ anonymous_id, idempotency_key }` with the `Idempotency-Key`
+    /// header, and nothing of any other identity. Any HTTP answer is
+    /// returned; only a request that got no answer throws.
+    func requestDeletion(anonymousId: String, idempotencyKey: String) async throws -> DeletionWireAnswer
+}
+
+internal final class BackendHttpClientDeletionNetwork: DeletionNetwork, @unchecked Sendable {
+    static let path = DeletionHold.deletionPath
+
+    private let http: BackendHttpClient
+
+    init(http: BackendHttpClient = .shared) {
+        self.http = http
+    }
+
+    func requestDeletion(anonymousId: String, idempotencyKey: String) async throws -> DeletionWireAnswer {
+        let body = try JSONSerialization.data(
+            withJSONObject: ["anonymous_id": anonymousId, "idempotency_key": idempotencyKey],
+            options: [.sortedKeys]
+        )
+        do {
+            // One attempt per call: the deletion flow owns its repeats (a 202
+            // is repeated with the same key, and an unanswered request is
+            // repeated at configure and foreground with backoff).
+            let response = try await http.postResponse(
+                path: Self.path,
+                body: body,
+                headers: ["Idempotency-Key": idempotencyKey],
+                maxRetries: 0,
+                readsCodedErrors: true
+            )
+            let json = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] ?? [:]
+            return DeletionWireAnswer(
+                statusCode: response.statusCode,
+                status: json["status"] as? String,
+                code: nil,
+                deletionId: (json["deletion_id"] as? String).flatMap(BackendCodedError.uuidShaped),
+                background: json["background"] as? String,
+                retryAfter: response.retryAfterSeconds,
+                message: nil
+            )
+        } catch let coded as BackendCodedError {
+            return DeletionWireAnswer(
+                statusCode: coded.statusCode,
+                status: nil,
+                code: coded.code,
+                deletionId: coded.deletionId,
+                background: nil,
+                retryAfter: coded.retryAfter,
+                message: coded.message
+            )
+        }
+    }
+}
